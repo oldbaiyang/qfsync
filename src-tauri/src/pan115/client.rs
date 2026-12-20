@@ -150,7 +150,6 @@ impl Pan115Client {
                 .get("message")
                 .and_then(|v| v.as_str())
                 .unwrap_or("接口错误");
-            eprintln!("[qfsync-debug] request failed path={path} body={body}");
             return Err(AppError::Pan115(msg.to_string()));
         }
         Ok(body)
@@ -233,7 +232,6 @@ impl Pan115Client {
     ///
     /// 使用 `/open/ufile/update` 接口，参数为 `file_id` + `file_name`。
     pub async fn rename(&self, file_id: &str, _to_cid: &str, new_name: &str) -> AppResult<()> {
-        eprintln!("[qfsync-debug] rename file_id={file_id:?} new_name={new_name:?}");
         self.request(
             reqwest::Method::POST,
             API_UPDATE,

@@ -25,3 +25,6 @@ dist-ssr
 
 # WorkBuddy local project data
 .workbuddy/
+
+# WorkBuddy AI local data
+.workbuddy-ai/

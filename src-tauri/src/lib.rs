@@ -659,13 +659,90 @@ fn save_device_session(device: DeviceCode) {
     *guard = Some(device);
 }
 
+/// 初始化系统顶部状态栏托盘图标与菜单（macOS 菜单栏 / Windows 托盘区）。
+///
+/// 关闭主窗口后应用不退出：窗口隐藏、Dock 图标隐藏，仅保留状态栏图标后台运行
+/// （自动同步监听与同步执行器不受影响）。左键点击图标或选择「显示主窗口」恢复窗口。
+fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
+    use tauri::menu::{Menu, MenuItem};
+    use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+
+    let show_item = MenuItem::with_id(app, "show", "显示主窗口", true, None::<&str>)?;
+    let quit_item = MenuItem::with_id(app, "quit", "退出 qfsync", true, None::<&str>)?;
+    let menu = Menu::with_items(app, &[&show_item, &quit_item])?;
+
+    let mut builder = TrayIconBuilder::with_id("qfsync-tray")
+        // 固定 autosave 名称：macOS 据此把状态项放入菜单栏并记住用户拖动后的位置
+        .autosave_name("com.zcy.qfsync.tray")
+        .tooltip("qfsync · 目录同步工具")
+        .menu(&menu)
+        .show_menu_on_left_click(false)
+        .on_menu_event(|app, event| match event.id.as_ref() {
+            "show" => show_main_window(app),
+            "quit" => app.exit(0),
+            _ => {}
+        })
+        .on_tray_icon_event(|tray, event| {
+            if let TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            } = event
+            {
+                show_main_window(tray.app_handle());
+            }
+        });
+
+    if let Some(icon) = app.default_window_icon() {
+        // macOS 使用模板图标：跟随系统浅色/深色菜单栏自动反色
+        #[cfg(target_os = "macos")]
+        {
+            builder = builder.icon_templated(icon.clone());
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            builder = builder.icon(icon.clone());
+        }
+    }
+
+    builder.build(app)?;
+    Ok(())
+}
+
+/// 显示主窗口并切回前台：恢复 Dock 图标、取消最小化并聚焦。
+fn show_main_window(app: &tauri::AppHandle) {
+    #[cfg(target_os = "macos")]
+    let _ = app.set_dock_visibility(true);
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.show();
+        let _ = window.unminimize();
+        let _ = window.set_focus();
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_fs::init())
+        .on_window_event(|window, event| {
+            // 关闭主窗口时只隐藏不退出，应用驻留顶部状态栏后台运行
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                if window.label() == "main" {
+                    api.prevent_close();
+                    let _ = window.hide();
+                    #[cfg(target_os = "macos")]
+                    {
+                        let _ = window.app_handle().set_dock_visibility(false);
+                    }
+                }
+            }
+        })
         .setup(|app| {
+            // 系统顶部状态栏托盘图标
+            setup_tray(app)?;
+
             // 初始化应用状态：定位数据目录并加载已保存的登录态
             let data_dir = app
                 .path()
@@ -712,13 +789,17 @@ pub fn run() {
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
-        .run(|app_handle, event| {
+        .run(|app_handle, event| match event {
             // 退出时停止所有目录监听器
-            if let tauri::RunEvent::Exit = event {
+            tauri::RunEvent::Exit => {
                 if let Some(state) = app_handle.try_state::<Arc<AppState>>() {
                     state.watchers.stop_all();
                 }
             }
+            // 用户从访达 / 启动台再次打开应用时，恢复主窗口
+            #[cfg(target_os = "macos")]
+            tauri::RunEvent::Reopen { .. } => show_main_window(app_handle),
+            _ => {}
         });
 }
 

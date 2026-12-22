@@ -2,11 +2,12 @@
 //!
 //! 持有登录态 token、配置存储等全局可变状态，供 Tauri command 访问。
 
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
-use crate::config::{AppConfig, ConfigStore};
+use crate::config::{AppConfig, ConfigStore, SyncStateStore, TaskStore};
 use crate::error::AppResult;
 use crate::pan115::TokenSet;
+use crate::sync::watcher::WatcherManager;
 
 /// 应用全局状态。
 pub struct AppState {
@@ -14,13 +15,24 @@ pub struct AppState {
     pub token: Mutex<Option<TokenSet>>,
     /// 配置存储（用于持久化登录态）
     pub config: ConfigStore,
+    /// 双向同步基线存储
+    pub sync_state: Arc<SyncStateStore>,
+    /// 同步任务存储
+    pub tasks: TaskStore,
+    /// 本地目录监听与自动同步管理
+    pub watchers: WatcherManager,
 }
 
 impl AppState {
-    pub fn new(config: ConfigStore) -> Self {
+    pub fn new(config: ConfigStore, watchers: WatcherManager) -> Self {
+        let sync_state = Arc::new(SyncStateStore::new(config.data_dir()));
+        let tasks = TaskStore::new(config.data_dir());
         Self {
             token: Mutex::new(None),
             config,
+            sync_state,
+            tasks,
+            watchers,
         }
     }
 

@@ -35,6 +35,9 @@ pub enum AppError {
     #[error("同步错误: {0}")]
     Sync(String),
 
+    #[error("同步已暂停")]
+    Cancelled,
+
     #[error("{0}")]
     Other(String),
 }

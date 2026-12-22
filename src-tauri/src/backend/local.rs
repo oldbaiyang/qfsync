@@ -19,15 +19,47 @@ impl LocalBackend {
     }
 
     /// 将相对路径解析为根目录下的绝对路径，并做安全检查防止越界。
+    ///
+    /// - 逐段校验，拒绝 `..` 段，杜绝词法逃逸；
+    /// - 根目录先 canonicalize，避免根目录本身含符号链接（如 macOS 的 /tmp、/var）时误判越界；
+    /// - 目标不存在时，取最深的已存在祖先做 canonicalize 校验后再拼回剩余段，
+    ///   防止通过符号链接目录逃逸出根目录。
     fn resolve(&self, rel: &str) -> AppResult<PathBuf> {
-        let rel = rel.trim_start_matches('/');
-        let full = self.root.join(rel);
         let canon_root = self.root.canonicalize().map_err(AppError::Io)?;
-        let full = full.canonicalize().unwrap_or(full);
-        if !full.starts_with(&canon_root) && full != canon_root {
+        let mut target = canon_root.clone();
+        for seg in rel.split('/') {
+            match seg {
+                "" | "." => continue,
+                ".." => {
+                    return Err(AppError::Other(format!(
+                        "路径越界: {rel} 超出本地根目录范围"
+                    )))
+                }
+                other => target.push(other),
+            }
+        }
+
+        // 找到最深的已存在祖先并规范化
+        let mut existing = target.clone();
+        let mut tail: Vec<std::ffi::OsString> = Vec::new();
+        while !existing.exists() {
+            match (existing.parent(), existing.file_name()) {
+                (Some(parent), Some(name)) => {
+                    tail.push(name.to_os_string());
+                    existing = parent.to_path_buf();
+                }
+                _ => break,
+            }
+        }
+        let canon_existing = existing.canonicalize().map_err(AppError::Io)?;
+        if !canon_existing.starts_with(&canon_root) {
             return Err(AppError::Other(format!(
                 "路径越界: {rel} 超出本地根目录范围"
             )));
+        }
+        let mut full = canon_existing;
+        for seg in tail.into_iter().rev() {
+            full.push(seg);
         }
         Ok(full)
     }

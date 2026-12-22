@@ -182,8 +182,10 @@ impl StorageBackend for Pan115Backend {
             .find(|f| f.name == name)
             .ok_or_else(|| AppError::Sync(format!("远端条目不存在: {remote_path}")))?;
 
+        // 115 删除接口需要 parent_id（条目所在父目录的 cid）
+        let parent_cid = self.resolve_dir_cid(parent).await?;
         self.client
-            .delete(&file.file_id, file.file_category == "0")
+            .delete(&file.file_id, &parent_cid, file.file_category == "0")
             .await?;
         let trimmed = remote_path.trim_matches('/').to_string();
         self.dir_cache.write().unwrap().remove(&trimmed);

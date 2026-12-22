@@ -38,6 +38,7 @@ thiserror = "2"
 async-trait = "0.1"
 uuid = { version = "1", features = ["v4"] }
 chrono = { version = "0.4", features = ["serde"] }
+notify = "7"
 
 
 # Read the optimization guideline for more details: https://tauri.app/concept/size/#cargo-configuration

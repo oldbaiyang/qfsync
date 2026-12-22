@@ -23,7 +23,10 @@ export default defineConfig(() => ({
           host,
           port: 1421,
         }
-      : undefined,
+      : {
+          // 开发环境里 HMR 连接异常时不要在页面上弹错误遮罩，避免挡住应用界面
+          overlay: false,
+        },
     watch: {
       // 3. tell Vite to ignore watching `src-tauri`
       ignored: ["**/src-tauri/**"],

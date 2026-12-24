@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, computed, watch, onMounted, onUnmounted } from "vue";
+import { ref, computed, watch, nextTick, onMounted, onUnmounted } from "vue";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
@@ -64,6 +64,11 @@ const taskStatuses = ref<Record<string, WatcherStatus>>({});
 const deleteArmed = ref(false);
 let deleteTimer: number | null = null;
 
+// 当前页面：任务配置 / 执行监控
+const page = ref<"config" | "monitor">("config");
+// 手动触发同步但后端尚未推送 syncing 状态的任务（避免按钮闪烁）
+const manualSyncing = ref<Record<string, boolean>>({});
+
 const currentTask = computed(
   () => tasks.value.find((t) => t.id === activeTaskId.value) || null
 );
@@ -71,24 +76,37 @@ const currentStatus = computed<WatcherStatus | null>(
   () => taskStatuses.value[activeTaskId.value] || null
 );
 const paused = computed(() => !!currentStatus.value?.paused);
-const statusText = computed(() => {
-  if (!activeTaskId.value) return "未保存";
-  const s = currentStatus.value;
-  if (!s) return "未开启自动同步";
-  if (s.paused) return s.syncing ? "暂停中…" : "已暂停";
-  if (s.syncing) return "同步中…";
-  if (s.error) return `监听异常：${s.error}`;
-  if (s.watching) return "自动同步监听中";
+
+function isSyncing(id: string): boolean {
+  return !!taskStatuses.value[id]?.syncing || !!manualSyncing.value[id];
+}
+
+const syncing = computed(() => isSyncing(activeTaskId.value));
+const anySyncing = computed(() => tasks.value.some((t) => isSyncing(t.id)));
+
+function statusTextOf(id: string): string {
+  if (!id) return "未保存";
+  const s = taskStatuses.value[id];
+  const busy = isSyncing(id);
+  if (s?.paused && !busy) return "已暂停";
+  if (busy) return "同步中…";
+  if (s?.error) return `监听异常：${s.error}`;
+  if (s?.watching) return "监听中";
   return "未开启自动同步";
-});
-const statusClass = computed(() => {
-  const s = currentStatus.value;
-  if (!activeTaskId.value) return "muted";
+}
+
+function statusClassOf(id: string): string {
+  if (!id) return "muted";
+  const s = taskStatuses.value[id];
   if (s?.paused) return "warn";
   if (s?.error) return "warn";
+  if (isSyncing(id)) return "info";
   if (s?.watching) return "ok";
   return "muted";
-});
+}
+
+const statusText = computed(() => statusTextOf(activeTaskId.value));
+const statusClass = computed(() => statusClassOf(activeTaskId.value));
 
 // ===== 网盘目录浏览器 =====
 const showDirBrowser = ref(false);
@@ -107,16 +125,31 @@ const newDirName = ref("");
 const renamingTarget = ref<string | null>(null); // 被重命名的目录名
 const renameNewName = ref("");
 
-const syncing = ref(false);
-const progress = ref<{
+interface ProgressInfo {
   currentPath: string;
   done: number;
   total: number;
   action: string;
   transferred: number;
   fileSize: number;
-} | null>(null);
+}
+
+// 每个任务各自的实时进度（支持同时观察多个任务）
+const taskProgress = ref<Record<string, ProgressInfo>>({});
+// 当前选中任务的进度
+const progress = computed<ProgressInfo | null>(
+  () => taskProgress.value[activeTaskId.value] || null
+);
+
+function clearTaskProgress(id: string) {
+  if (!taskProgress.value[id]) return;
+  const next = { ...taskProgress.value };
+  delete next[id];
+  taskProgress.value = next;
+}
+
 const logs = ref<string[]>([]);
+const logsEl = ref<HTMLElement | null>(null);
 
 const qrImage = ref("");
 const qrUid = ref("");
@@ -134,6 +167,13 @@ function formatSize(bytes: number): string {
 function addLog(msg: string) {
   logs.value.push(`[${new Date().toLocaleTimeString()}] ${msg}`);
   if (logs.value.length > 200) logs.value.shift();
+  nextTick(() => {
+    if (logsEl.value) logsEl.value.scrollTop = logsEl.value.scrollHeight;
+  });
+}
+
+function clearLogs() {
+  logs.value = [];
 }
 
 function formatTime(ts: number): string {
@@ -243,7 +283,6 @@ function applyTask(t: SyncTask) {
   autoSync.value = t.auto_sync;
   debounceSeconds.value = t.debounce_seconds;
   excludes.value = [...(t.excludes || [])];
-  syncing.value = !!taskStatuses.value[t.id]?.syncing;
 }
 
 async function loadTasks() {
@@ -306,8 +345,8 @@ async function selectTask(id: string) {
   if (!id) return;
   const t = tasks.value.find((x) => x.id === id);
   if (!t) return;
+  deleteArmed.value = false;
   applyTask(t);
-  progress.value = null;
   try {
     await invoke("set_active_task", { id: t.id });
   } catch (e) {
@@ -329,8 +368,6 @@ function newTask() {
   showExcludePicker.value = false;
   excludePickerRel.value = "";
   excludePickerDirs.value = [];
-  progress.value = null;
-  syncing.value = false;
   deleteArmed.value = false;
   invoke("set_active_task", { id: null }).catch(() => {});
   addLog("新建同步任务：填写配置后点击「保存任务」或「开始同步」");
@@ -363,6 +400,7 @@ async function deleteCurrentTask() {
     const next = { ...taskStatuses.value };
     delete next[id];
     taskStatuses.value = next;
+    clearTaskProgress(id);
     addLog(`已删除任务: ${t?.name || ""}`);
     if (tasks.value.length > 0) {
       applyTask(tasks.value[0]);
@@ -618,6 +656,13 @@ function cancelRename() {
 }
 
 // ===== 同步 =====
+function setManualSyncing(id: string, on: boolean) {
+  const next = { ...manualSyncing.value };
+  if (on) next[id] = true;
+  else delete next[id];
+  manualSyncing.value = next;
+}
+
 async function startSync() {
   if (!localPath.value) {
     addLog("请先选择要同步的本地目录");
@@ -630,16 +675,17 @@ async function startSync() {
   // 同步前自动保存当前配置为任务
   const saved = await saveCurrentTask(true);
   if (!saved) return;
+  if (isSyncing(saved.id)) return;
   // 若任务处于暂停状态，点击「开始同步」即重新启动任务（解除暂停并重置取消令牌）
-  if (paused.value) {
+  if (taskStatuses.value[saved.id]?.paused) {
     try {
       await invoke("resume_task", { taskId: saved.id });
     } catch (e) {
       addLog(`恢复任务失败: ${e}`);
     }
   }
-  syncing.value = true;
-  progress.value = null;
+  setManualSyncing(saved.id, true);
+  clearTaskProgress(saved.id);
   const remoteDesc = saved.remote_path || "网盘根目录";
   addLog(`开始同步（${directionLabelOf(saved.direction)}）: ${saved.local_path} ↔ ${remoteDesc}`);
   try {
@@ -667,20 +713,35 @@ async function startSync() {
       }
     }
   } finally {
-    syncing.value = false;
-    progress.value = null;
+    setManualSyncing(saved.id, false);
+    clearTaskProgress(saved.id);
   }
 }
 
+// 保存配置并立即切到监控页执行
+async function saveAndSync() {
+  if (!localPath.value) {
+    addLog("请先选择要同步的本地目录");
+    return;
+  }
+  page.value = "monitor";
+  await startSync();
+}
+
 // ===== 暂停 / 恢复同步 =====
-async function pauseSync() {
-  if (!activeTaskId.value) return;
+async function pauseTaskById(id: string) {
+  if (!id) return;
   try {
-    await invoke("pause_task", { taskId: activeTaskId.value });
-    addLog("已暂停同步");
+    await invoke("pause_task", { taskId: id });
+    const t = tasks.value.find((x) => x.id === id);
+    addLog(`已暂停同步${t ? `: ${t.name}` : ""}`);
   } catch (e) {
     addLog(`暂停失败: ${e}`);
   }
+}
+
+async function pauseSync() {
+  await pauseTaskById(activeTaskId.value);
 }
 
 // ===== 生命周期 =====
@@ -688,7 +749,7 @@ onMounted(async () => {
   await checkLogin();
   await loadTasks();
 
-  // 监听同步进度事件（按当前任务过滤）
+  // 监听同步进度事件（按任务分别记录，支持同时查看多个任务的进度）
   const unlistenProgress = await listen<{
     task_id: string;
     current_path: string;
@@ -698,14 +759,17 @@ onMounted(async () => {
     transferred: number;
     file_size: number;
   }>("sync-progress", (event) => {
-    if (event.payload.task_id !== activeTaskId.value) return;
-    progress.value = {
-      currentPath: event.payload.current_path,
-      done: event.payload.done,
-      total: event.payload.total,
-      action: event.payload.action,
-      transferred: event.payload.transferred,
-      fileSize: event.payload.file_size,
+    const p = event.payload;
+    taskProgress.value = {
+      ...taskProgress.value,
+      [p.task_id]: {
+        currentPath: p.current_path,
+        done: p.done,
+        total: p.total,
+        action: p.action,
+        transferred: p.transferred,
+        fileSize: p.file_size,
+      },
     };
   });
 
@@ -721,6 +785,7 @@ onMounted(async () => {
     last_sync_at: number | null;
   }>("sync-finished", (event) => {
     const p = event.payload;
+    clearTaskProgress(p.task_id);
     const t = tasks.value.find((x) => x.id === p.task_id);
     if (t) {
       if (!p.cancelled) t.last_sync_at = p.last_sync_at;
@@ -738,9 +803,6 @@ onMounted(async () => {
         p.report?.errors?.forEach((e) => addLog(`[自动] 错误: ${e}`));
       } else {
         addLog(`[自动] 同步失败: ${p.error}`);
-      }
-      if (p.task_id === activeTaskId.value) {
-        progress.value = null;
       }
     }
   });
@@ -763,9 +825,7 @@ onMounted(async () => {
         error: p.error,
       },
     };
-    if (p.task_id === activeTaskId.value) {
-      syncing.value = p.syncing;
-    }
+    if (!p.syncing) clearTaskProgress(p.task_id);
   });
 
   onUnmounted(() => {
@@ -780,245 +840,474 @@ onMounted(async () => {
 
 <template>
   <div class="app">
-    <header class="header">
-      <h1>qfsync</h1>
-      <span class="subtitle">本地目录 ↔ 115 网盘同步工具</span>
-      <div class="login-status">
+    <!-- 侧边栏 -->
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="brand-logo">qf</div>
+        <div class="brand-text">
+          <div class="brand-name">qfsync</div>
+          <div class="brand-sub">115 网盘同步工具</div>
+        </div>
+      </div>
+
+      <nav class="nav">
         <template v-if="loggedIn">
-          <span class="badge ok">已登录 · {{ userId }}</span>
-          <button class="btn ghost" @click="logout">退出</button>
+          <button
+            class="nav-item"
+            :class="{ active: page === 'config' }"
+            @click="page = 'config'"
+          >
+            <span class="nav-icon">⚙</span>
+            <span>任务配置</span>
+          </button>
+          <button
+            class="nav-item"
+            :class="{ active: page === 'monitor' }"
+            @click="page = 'monitor'"
+          >
+            <span class="nav-icon">▶</span>
+            <span>执行监控</span>
+            <span v-if="anySyncing" class="nav-dot" title="有任务正在同步"></span>
+          </button>
         </template>
         <template v-else>
-          <span class="badge warn">未登录</span>
+          <button class="nav-item active">
+            <span class="nav-icon">🔑</span>
+            <span>扫码登录</span>
+          </button>
+        </template>
+      </nav>
+
+      <div class="sidebar-footer">
+        <template v-if="loggedIn">
+          <div class="account">
+            <span class="avatar">115</span>
+            <div class="account-info">
+              <div class="account-name" :title="userId">{{ userId }}</div>
+              <div class="account-sub">已登录</div>
+            </div>
+          </div>
+          <button class="btn ghost sm" @click="logout">退出登录</button>
+        </template>
+        <template v-else>
+          <div class="account">
+            <span class="avatar muted">?</span>
+            <div class="account-info">
+              <div class="account-name">未登录</div>
+              <div class="account-sub off">请先扫码登录</div>
+            </div>
+          </div>
         </template>
       </div>
-    </header>
+    </aside>
 
-    <!-- 登录区 -->
-    <section v-if="!loggedIn" class="card login-card">
-      <h2>登录 115 网盘</h2>
-      <p class="hint">使用 115 App 扫码登录，安全便捷。</p>
-      <button class="btn primary" @click="startQrLogin">生成登录二维码</button>
+    <!-- 主内容区 -->
+    <main class="main">
+      <!-- 未登录：登录页 -->
+      <div v-if="!loggedIn" class="login-wrap">
+        <section class="card login-card">
+          <div class="login-badge">115</div>
+          <h2>登录 115 网盘</h2>
+          <p class="hint">使用 115 App 扫码登录，登录后即可配置同步任务并开始同步。</p>
+          <button class="btn primary lg" @click="startQrLogin">生成登录二维码</button>
 
-      <div v-if="qrImage" class="qr-box">
-        <img :src="qrImage" alt="登录二维码" />
-        <div class="qr-tip">
-          <template v-if="qrStatus === ''">请用 115 App 扫码</template>
-          <template v-else-if="qrStatus === 'scanned'">已扫码，请在手机上确认</template>
-          <template v-else-if="qrStatus === 'expired'">
-            <span class="warn-text">二维码已过期</span>
-          </template>
-        </div>
-        <button v-if="qrStatus === 'expired'" class="btn ghost" @click="startQrLogin">重新生成</button>
-      </div>
-    </section>
-
-    <!-- 同步配置区 -->
-    <section class="card">
-      <h2>同步配置</h2>
-
-      <div class="field">
-        <label>同步任务</label>
-        <div class="task-row">
-          <select
-            class="select-input"
-            :value="activeTaskId"
-            @change="selectTask(($event.target as HTMLSelectElement).value)"
-          >
-            <option value="" disabled>{{ tasks.length ? "选择任务…" : "暂无保存的任务" }}</option>
-            <option v-for="t in tasks" :key="t.id" :value="t.id">
-              {{ t.name }}（{{ t.local_path }} ↔ {{ t.remote_path || "网盘根目录" }}）
-            </option>
-          </select>
-          <button class="btn" @click="newTask">新建</button>
-          <button class="btn" :class="{ danger: deleteArmed }" @click="deleteCurrentTask">
-            {{ deleteArmed ? "确认删除？" : "删除" }}
-          </button>
-        </div>
-        <div class="task-status-line">
-          <span class="badge" :class="statusClass">{{ statusText }}</span>
-          <span v-if="currentTask?.last_sync_at" class="hint">
-            上次同步：{{ formatTime(currentTask.last_sync_at) }} · {{ currentTask.last_result }}
-          </span>
-          <span v-else-if="currentTask?.last_result" class="hint">
-            {{ currentTask.last_result }}
-          </span>
-        </div>
-      </div>
-
-      <div class="field">
-        <label>任务名称</label>
-        <input v-model="taskName" class="text-input" placeholder="默认使用本地目录名" />
-      </div>
-
-      <div class="field">
-        <label>本地目录</label>
-        <div class="dir-row">
-          <input v-model="localPath" placeholder="选择要同步的本地目录" readonly />
-          <button class="btn" @click="chooseDir">浏览…</button>
-        </div>
-      </div>
-
-      <div class="field">
-        <label>网盘目标目录</label>
-        <div class="dir-row">
-          <input v-model="remotePath" placeholder="留空则同步到网盘根目录" readonly />
-          <button class="btn" :disabled="!loggedIn" @click="openDirBrowser">浏览…</button>
-        </div>
-        <div class="hint">相对网盘根目录的路径，可点击「浏览」从网盘中选择</div>
-      </div>
-
-      <div class="field">
-        <label>同步方向</label>
-        <div class="radio-group">
-          <label class="radio">
-            <input type="radio" value="local_to_remote" v-model="direction" />
-            <span>本地 → 网盘（备份）</span>
-          </label>
-          <label class="radio">
-            <input type="radio" value="remote_to_local" v-model="direction" />
-            <span>网盘 → 本地（恢复）</span>
-          </label>
-          <label class="radio">
-            <input type="radio" value="bidirectional" v-model="direction" />
-            <span>双向同步（两端变更互相同步，删除会传播）</span>
-          </label>
-        </div>
-      </div>
-
-      <div v-if="direction === 'bidirectional'" class="field">
-        <label>冲突处理策略</label>
-        <select v-model="conflictStrategy" class="select-input">
-          <option value="newer_wins">保留较新（按修改时间）</option>
-          <option value="local_wins">本地优先</option>
-          <option value="remote_wins">网盘优先</option>
-          <option value="skip">跳过冲突（不做改动，下次再提示）</option>
-        </select>
-        <div class="hint">
-          两端同时修改同一文件时按此策略处理；首次同步没有历史基线，两端同名但内容不同的文件也会按冲突处理。
-        </div>
-      </div>
-
-      <div class="field">
-        <label class="checkbox-label">
-          <input
-            type="checkbox"
-            v-model="autoSync"
-            :disabled="direction === 'remote_to_local'"
-            @change="onAutoSyncChange"
-          />
-          <span>监听本地目录变化，自动同步</span>
-        </label>
-        <div v-if="autoSync && direction !== 'remote_to_local'" class="debounce-row">
-          <span class="hint">变更停止</span>
-          <input
-            type="number"
-            class="num-input"
-            min="2"
-            max="30"
-            v-model.number="debounceSeconds"
-            @change="onAutoSyncChange"
-          />
-          <span class="hint">秒后自动同步（2~30 秒）</span>
-        </div>
-        <div v-if="direction === 'remote_to_local'" class="hint">
-          「网盘 → 本地」方向不支持自动同步
-        </div>
-        <div v-else class="hint">
-          应用运行期间监听本地目录，新增/修改/删除文件在防抖后自动同步；只监听本地，不轮询网盘
-        </div>
-      </div>
-
-      <div class="field">
-        <label>排除子目录（可选）</label>
-        <div class="exclude-box">
-          <div v-if="excludes.length > 0" class="exclude-tags">
-            <span v-for="ex in excludes" :key="ex" class="exclude-tag">
-              <span class="exclude-tag-text" :title="ex">{{ ex }}</span>
-              <button class="exclude-tag-remove" title="移除" @click="removeExclude(ex)">×</button>
-            </span>
+          <div v-if="qrImage" class="qr-box">
+            <img :src="qrImage" alt="登录二维码" />
+            <div class="qr-tip">
+              <template v-if="qrStatus === ''">请用 115 App 扫码</template>
+              <template v-else-if="qrStatus === 'scanned'">已扫码，请在手机上确认</template>
+              <template v-else-if="qrStatus === 'expired'">
+                <span class="warn-text">二维码已过期</span>
+              </template>
+            </div>
+            <button v-if="qrStatus === 'expired'" class="btn ghost" @click="startQrLogin">
+              重新生成
+            </button>
           </div>
-          <span v-else class="exclude-empty">未排除任何目录</span>
-          <button
-            class="btn sm"
-            :disabled="!localPath || syncing"
-            @click="openExcludePicker"
-          >
-            选择排除目录…
-          </button>
-        </div>
-        <div class="hint">
-          排除的目录及其子树都不参与同步，也不触发自动同步
-          <template v-if="excludes.length"> · 已排除 {{ excludes.length }} 个目录</template>
-        </div>
+        </section>
       </div>
 
-      <div class="btn-row">
-        <button class="btn" :disabled="syncing || !localPath" @click="saveCurrentTask()">
-          保存任务
-        </button>
-        <button
-          class="btn primary big"
-          :disabled="syncing || !loggedIn || !localPath"
-          @click="startSync"
-        >
-          {{ syncing ? "同步中…" : "开始同步" }}
-        </button>
-        <button
-          class="btn"
-          :disabled="!syncing || !activeTaskId"
-          title="停止本次同步（自动同步也会暂停），之后点「开始同步」可重新启动"
-          @click="pauseSync"
-        >
-          暂停同步
-        </button>
-      </div>
-      <div v-if="paused && !syncing" class="hint paused-hint">
-        已暂停：本次同步已停止，自动同步已暂停；点击「开始同步」重新启动同步任务。
-      </div>
-
-      <!-- 进度条 -->
-      <div v-if="progress" class="progress-box">
-        <!-- 文件级进度（上传/下载时显示字节进度） -->
-        <div v-if="progress.fileSize > 0" class="file-progress">
-          <div class="progress-bar">
-            <div
-              class="progress-fill"
-              :style="{
-                width:
-                  progress.fileSize > 0
-                    ? Math.min(100, (progress.transferred / progress.fileSize) * 100) + '%'
-                    : '0%',
-              }"
-            ></div>
+      <!-- 已登录：分页内容 -->
+      <template v-else>
+        <header class="page-header">
+          <div>
+            <h1>{{ page === "config" ? "任务配置" : "执行监控" }}</h1>
+            <p class="page-desc">
+              {{
+                page === "config"
+                  ? "管理同步任务：本地目录、网盘目录、同步方向与自动同步规则"
+                  : "查看任务运行状态，开始 / 暂停同步并查看实时进度与日志"
+              }}
+            </p>
           </div>
-          <div class="progress-text">
-            <span>{{ progress.action }}: {{ progress.currentPath }}</span>
-            <span>{{ formatSize(progress.transferred) }} / {{ formatSize(progress.fileSize) }}</span>
-          </div>
-        </div>
-        <!-- 文件级进度条（总体进度） -->
-        <div class="progress-bar">
-          <div
-            class="progress-fill"
-            :style="{ width: progress.total > 0 ? (progress.done / progress.total) * 100 + '%' : '0%' }"
-          ></div>
-        </div>
-        <div class="progress-text">
-          <span>{{ progress.action }}: {{ progress.currentPath }}</span>
-          <span>{{ progress.done }}/{{ progress.total }} 个文件</span>
-        </div>
-      </div>
-    </section>
+          <span v-if="page === 'config'" class="badge" :class="statusClass">{{ statusText }}</span>
+        </header>
 
-    <!-- 日志区 -->
-    <section class="card">
-      <h2>日志</h2>
-      <div class="logs">
-        <div v-for="(line, i) in logs" :key="i" class="log-line">{{ line }}</div>
-        <div v-if="logs.length === 0" class="hint">暂无日志</div>
-      </div>
-    </section>
+        <!-- ========== 页面一：任务配置 ========== -->
+        <div v-if="page === 'config'" class="page-scroll">
+          <!-- 任务列表 -->
+          <section class="card">
+            <div class="card-head">
+              <h2>同步任务</h2>
+              <button class="btn primary sm" @click="newTask">＋ 新建任务</button>
+            </div>
+            <div v-if="tasks.length || !activeTaskId" class="task-grid">
+              <button
+                v-for="t in tasks"
+                :key="t.id"
+                class="task-card"
+                :class="{ active: t.id === activeTaskId }"
+                @click="selectTask(t.id)"
+              >
+                <div class="task-card-top">
+                  <span class="task-card-name">{{ t.name }}</span>
+                  <span class="badge" :class="statusClassOf(t.id)">{{ statusTextOf(t.id) }}</span>
+                </div>
+                <div class="task-card-path" :title="t.local_path">{{ t.local_path }}</div>
+                <div class="task-card-path" :title="t.remote_path">
+                  ↔ {{ t.remote_path || "网盘根目录" }}
+                </div>
+                <div class="task-card-tags">
+                  <span class="tag">{{ directionLabelOf(t.direction) }}</span>
+                  <span v-if="t.auto_sync" class="tag">自动同步</span>
+                </div>
+              </button>
+
+              <!-- 新建未保存的草稿卡片 -->
+              <div v-if="!activeTaskId" class="task-card active draft">
+                <div class="task-card-top">
+                  <span class="task-card-name">{{ taskName || "新建任务" }}</span>
+                  <span class="badge muted">未保存</span>
+                </div>
+                <div class="task-card-path">{{ localPath || "尚未选择本地目录" }}</div>
+                <div class="task-card-path">↔ {{ remotePath || "网盘根目录" }}</div>
+                <div class="task-card-tags">
+                  <span class="tag">{{ directionLabelOf(direction) }}</span>
+                  <span v-if="autoSync && direction !== 'remote_to_local'" class="tag">自动同步</span>
+                </div>
+              </div>
+            </div>
+            <div v-else class="empty">还没有同步任务，点击右上角「新建任务」开始配置</div>
+          </section>
+
+          <!-- 任务编辑表单 -->
+          <section class="card">
+            <div class="card-head">
+              <h2>{{ activeTaskId ? "编辑任务" : "新建任务" }}</h2>
+              <button
+                v-if="activeTaskId"
+                class="btn sm"
+                :class="{ danger: deleteArmed }"
+                @click="deleteCurrentTask"
+              >
+                {{ deleteArmed ? "确认删除？" : "删除任务" }}
+              </button>
+            </div>
+
+            <div class="field">
+              <label>任务名称</label>
+              <input v-model="taskName" class="text-input" placeholder="默认使用本地目录名" />
+            </div>
+
+            <div class="field">
+              <label>本地目录</label>
+              <div class="dir-row">
+                <input v-model="localPath" placeholder="选择要同步的本地目录" readonly />
+                <button class="btn" @click="chooseDir">浏览…</button>
+              </div>
+            </div>
+
+            <div class="field">
+              <label>网盘目标目录</label>
+              <div class="dir-row">
+                <input v-model="remotePath" placeholder="留空则同步到网盘根目录" readonly />
+                <button class="btn" @click="openDirBrowser">浏览…</button>
+              </div>
+              <div class="hint">相对网盘根目录的路径，可点击「浏览」从网盘中选择</div>
+            </div>
+
+            <div class="field">
+              <label>同步方向</label>
+              <div class="direction-grid">
+                <label
+                  class="direction-option"
+                  :class="{ active: direction === 'local_to_remote' }"
+                >
+                  <input type="radio" value="local_to_remote" v-model="direction" />
+                  <span class="direction-text">
+                    <span class="direction-title">本地 → 网盘</span>
+                    <span class="direction-sub">单向备份</span>
+                  </span>
+                </label>
+                <label
+                  class="direction-option"
+                  :class="{ active: direction === 'remote_to_local' }"
+                >
+                  <input type="radio" value="remote_to_local" v-model="direction" />
+                  <span class="direction-text">
+                    <span class="direction-title">网盘 → 本地</span>
+                    <span class="direction-sub">单向恢复</span>
+                  </span>
+                </label>
+                <label
+                  class="direction-option"
+                  :class="{ active: direction === 'bidirectional' }"
+                >
+                  <input type="radio" value="bidirectional" v-model="direction" />
+                  <span class="direction-text">
+                    <span class="direction-title">双向同步</span>
+                    <span class="direction-sub">两端变更互相传播</span>
+                  </span>
+                </label>
+              </div>
+            </div>
+
+            <div v-if="direction === 'bidirectional'" class="field">
+              <label>冲突处理策略</label>
+              <select v-model="conflictStrategy" class="select-input">
+                <option value="newer_wins">保留较新（按修改时间）</option>
+                <option value="local_wins">本地优先</option>
+                <option value="remote_wins">网盘优先</option>
+                <option value="skip">跳过冲突（不做改动，下次再提示）</option>
+              </select>
+              <div class="hint">
+                两端同时修改同一文件时按此策略处理；首次同步没有历史基线，两端同名但内容不同的文件也会按冲突处理。
+              </div>
+            </div>
+
+            <div class="field">
+              <label class="checkbox-label">
+                <input
+                  type="checkbox"
+                  v-model="autoSync"
+                  :disabled="direction === 'remote_to_local'"
+                  @change="onAutoSyncChange"
+                />
+                <span>监听本地目录变化，自动同步</span>
+              </label>
+              <div v-if="autoSync && direction !== 'remote_to_local'" class="debounce-row">
+                <span class="hint">变更停止</span>
+                <input
+                  type="number"
+                  class="num-input"
+                  min="2"
+                  max="30"
+                  v-model.number="debounceSeconds"
+                  @change="onAutoSyncChange"
+                />
+                <span class="hint">秒后自动同步（2~30 秒）</span>
+              </div>
+              <div v-if="direction === 'remote_to_local'" class="hint">
+                「网盘 → 本地」方向不支持自动同步
+              </div>
+              <div v-else class="hint">
+                应用运行期间监听本地目录，新增/修改/删除文件在防抖后自动同步；只监听本地，不轮询网盘
+              </div>
+            </div>
+
+            <div class="field">
+              <label>排除子目录（可选）</label>
+              <div class="exclude-box">
+                <div v-if="excludes.length > 0" class="exclude-tags">
+                  <span v-for="ex in excludes" :key="ex" class="exclude-tag">
+                    <span class="exclude-tag-text" :title="ex">{{ ex }}</span>
+                    <button class="exclude-tag-remove" title="移除" @click="removeExclude(ex)">
+                      ×
+                    </button>
+                  </span>
+                </div>
+                <span v-else class="exclude-empty">未排除任何目录</span>
+                <button
+                  class="btn sm"
+                  :disabled="!localPath || syncing"
+                  @click="openExcludePicker"
+                >
+                  选择排除目录…
+                </button>
+              </div>
+              <div class="hint">
+                排除的目录及其子树都不参与同步，也不触发自动同步
+                <template v-if="excludes.length"> · 已排除 {{ excludes.length }} 个目录</template>
+              </div>
+            </div>
+
+            <div class="form-actions">
+              <button class="btn" :disabled="syncing || !localPath" @click="saveCurrentTask()">
+                保存任务
+              </button>
+              <button class="btn primary" :disabled="syncing || !localPath" @click="saveAndSync">
+                {{ syncing ? "同步中…" : "保存并开始同步" }}
+              </button>
+            </div>
+          </section>
+        </div>
+
+        <!-- ========== 页面二：执行监控 ========== -->
+        <div v-else class="page-scroll">
+          <!-- 任务切换卡片（tab） -->
+          <section class="card">
+            <div class="card-head">
+              <h2>同步任务</h2>
+              <span class="hint">点击卡片切换任务</span>
+            </div>
+            <div v-if="tasks.length === 0" class="empty">
+              暂无任务，请先到「任务配置」创建同步任务
+            </div>
+            <div v-else class="task-grid">
+              <button
+                v-for="t in tasks"
+                :key="t.id"
+                class="task-card"
+                :class="{ active: t.id === activeTaskId }"
+                @click="selectTask(t.id)"
+              >
+                <div class="task-card-top">
+                  <span class="task-card-name">{{ t.name }}</span>
+                  <span class="badge" :class="statusClassOf(t.id)">{{ statusTextOf(t.id) }}</span>
+                </div>
+                <div class="task-card-path" :title="t.local_path">{{ t.local_path }}</div>
+                <div class="task-card-path" :title="t.remote_path">
+                  ↔ {{ t.remote_path || "网盘根目录" }}
+                </div>
+                <div class="task-card-tags">
+                  <span class="tag">{{ directionLabelOf(t.direction) }}</span>
+                  <span v-if="t.auto_sync" class="tag">自动同步</span>
+                </div>
+                <div v-if="taskProgress[t.id]" class="card-progress">
+                  <div class="progress-bar thin">
+                    <div
+                      class="progress-fill"
+                      :style="{
+                        width:
+                          taskProgress[t.id].total > 0
+                            ? (taskProgress[t.id].done / taskProgress[t.id].total) * 100 + '%'
+                            : '0%',
+                      }"
+                    ></div>
+                  </div>
+                  <div class="card-progress-text">
+                    {{ taskProgress[t.id].action }} {{ taskProgress[t.id].done }}/{{
+                      taskProgress[t.id].total
+                    }}
+                    <template v-if="taskProgress[t.id].fileSize > 0">
+                      · {{ formatSize(taskProgress[t.id].transferred) }}/{{
+                        formatSize(taskProgress[t.id].fileSize)
+                      }}
+                    </template>
+                  </div>
+                </div>
+                <div v-else-if="isSyncing(t.id)" class="card-progress-text">正在准备同步…</div>
+              </button>
+            </div>
+          </section>
+
+          <!-- 当前任务执行面板 -->
+          <section class="card exec-card">
+            <div class="exec-head">
+              <div class="exec-title">
+                <div class="exec-kicker">
+                  <span class="exec-kicker-label">当前任务</span>
+                  <span v-if="tasks.length > 1" class="exec-kicker-hint">
+                    点击上方卡片可切换任务
+                  </span>
+                </div>
+                <h2>{{ currentTask?.name || taskName || "新建任务" }}</h2>
+                <div class="exec-paths">
+                  <span class="path-chip" :title="localPath">{{ localPath || "未选择本地目录" }}</span>
+                  <span class="arrow">↔</span>
+                  <span class="path-chip" :title="remotePath">{{ remotePath || "网盘根目录" }}</span>
+                </div>
+              </div>
+              <div class="exec-actions">
+                <button
+                  class="btn primary"
+                  :disabled="syncing || !loggedIn || !localPath"
+                  @click="startSync"
+                >
+                  {{ syncing ? "同步中…" : "开始同步" }}
+                </button>
+                <button
+                  class="btn"
+                  :disabled="!syncing || !activeTaskId"
+                  title="停止本次同步（自动同步也会暂停），之后点「开始同步」可重新启动"
+                  @click="pauseSync"
+                >
+                  暂停同步
+                </button>
+              </div>
+            </div>
+
+            <div class="exec-status-line">
+              <span class="badge" :class="statusClass">{{ statusText }}</span>
+              <span class="tag">{{ directionLabelOf(direction) }}</span>
+              <span v-if="autoSync && direction !== 'remote_to_local'" class="tag">
+                自动同步 · 防抖 {{ debounceSeconds }}s
+              </span>
+              <span v-if="currentTask?.last_sync_at" class="hint">
+                上次同步：{{ formatTime(currentTask.last_sync_at) }} · {{ currentTask.last_result }}
+              </span>
+              <span v-else-if="currentTask?.last_result" class="hint">
+                {{ currentTask.last_result }}
+              </span>
+            </div>
+
+            <div v-if="paused && !syncing" class="paused-hint">
+              已暂停：本次同步已停止，自动同步已暂停；点击「开始同步」重新启动同步任务。
+            </div>
+
+            <!-- 进度条 -->
+            <div v-if="progress" class="progress-box">
+              <!-- 文件级进度（上传/下载时显示字节进度） -->
+              <div v-if="progress.fileSize > 0" class="file-progress">
+                <div class="progress-bar">
+                  <div
+                    class="progress-fill"
+                    :style="{
+                      width:
+                        progress.fileSize > 0
+                          ? Math.min(100, (progress.transferred / progress.fileSize) * 100) + '%'
+                          : '0%',
+                    }"
+                  ></div>
+                </div>
+                <div class="progress-text">
+                  <span>{{ progress.action }}: {{ progress.currentPath }}</span>
+                  <span>
+                    {{ formatSize(progress.transferred) }} / {{ formatSize(progress.fileSize) }}
+                  </span>
+                </div>
+              </div>
+              <!-- 总体进度 -->
+              <div class="progress-bar">
+                <div
+                  class="progress-fill"
+                  :style="{
+                    width: progress.total > 0 ? (progress.done / progress.total) * 100 + '%' : '0%',
+                  }"
+                ></div>
+              </div>
+              <div class="progress-text">
+                <span>{{ progress.action }}: {{ progress.currentPath }}</span>
+                <span>{{ progress.done }}/{{ progress.total }} 个文件</span>
+              </div>
+            </div>
+            <div v-else-if="syncing" class="progress-idle">正在准备同步…</div>
+          </section>
+
+          <!-- 日志区 -->
+          <section class="card">
+            <div class="card-head">
+              <h2>运行日志</h2>
+              <button v-if="logs.length" class="btn ghost sm" @click="clearLogs">清空</button>
+            </div>
+            <div ref="logsEl" class="logs">
+              <div v-for="(line, i) in logs" :key="i" class="log-line">{{ line }}</div>
+              <div v-if="logs.length === 0" class="hint">暂无日志</div>
+            </div>
+          </section>
+        </div>
+      </template>
+    </main>
 
     <!-- 网盘目录浏览模态框 -->
     <div v-if="showDirBrowser" class="modal-mask" @click.self="showDirBrowser = false">
@@ -1066,7 +1355,9 @@ onMounted(async () => {
                 <span class="dir-icon">📁</span>
                 <span class="dir-name">{{ entry.name }}</span>
                 <span class="dir-actions" @click.stop>
-                  <button class="rename-btn" title="重命名" @click="startRename(entry.name)">重命名</button>
+                  <button class="rename-btn" title="重命名" @click="startRename(entry.name)">
+                    重命名
+                  </button>
                 </span>
               </div>
             </template>
@@ -1164,132 +1455,486 @@ onMounted(async () => {
     "Microsoft YaHei", sans-serif;
   font-size: 14px;
   line-height: 1.6;
-  color: #1a1a1a;
-  background-color: #f5f6f8;
   font-synthesis: none;
   text-rendering: optimizeLegibility;
   -webkit-font-smoothing: antialiased;
+
+  --bg: #f4f5f7;
+  --surface: #ffffff;
+  --surface-2: #f7f8fa;
+  --border: #e3e5ea;
+  --border-strong: #cfd3da;
+  --text: #1a1a1a;
+  --text-2: #555b66;
+  --text-3: #8a8f98;
+  --primary: #2563eb;
+  --primary-hover: #1d4ed8;
+  --primary-soft: #eef3ff;
+  --primary-text: #1d4ed8;
+  --danger: #d32f2f;
+  --ok-bg: #e6f7e6;
+  --ok-text: #2e7d32;
+  --warn-bg: #fff3e0;
+  --warn-text: #e65100;
+  --muted-bg: #eef0f3;
+  --muted-text: #888;
+  --input-bg: #ffffff;
+  --log-bg: #fafafa;
+  --shadow: 0 1px 3px rgba(0, 0, 0, 0.06);
+  --shadow-lg: 0 8px 30px rgba(0, 0, 0, 0.2);
+  --mask: rgba(0, 0, 0, 0.4);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #1b1c1f;
+    --surface: #25262a;
+    --surface-2: #2e3035;
+    --border: #36383d;
+    --border-strong: #4a4d54;
+    --text: #e8e8e8;
+    --text-2: #b5b8bf;
+    --text-3: #858a93;
+    --primary: #3b82f6;
+    --primary-hover: #2563eb;
+    --primary-soft: #2a3550;
+    --primary-text: #8ab4ff;
+    --danger: #b71c1c;
+    --ok-bg: #1e3a1e;
+    --ok-text: #7ccf7c;
+    --warn-bg: #3a2a10;
+    --warn-text: #e8a04c;
+    --muted-bg: #3a3b40;
+    --muted-text: #999;
+    --input-bg: #33353a;
+    --log-bg: #1a1b1e;
+    --shadow: 0 1px 3px rgba(0, 0, 0, 0.3);
+    --shadow-lg: 0 8px 30px rgba(0, 0, 0, 0.5);
+    --mask: rgba(0, 0, 0, 0.55);
+  }
 }
 
 * {
   box-sizing: border-box;
 }
 
+html,
+body,
+#app {
+  height: 100%;
+}
+
 body {
   margin: 0;
+  background: var(--bg);
+  color: var(--text);
 }
 
+button,
+input,
+select {
+  font-family: inherit;
+}
+
+/* ===== 整体布局：侧边栏 + 主内容 ===== */
 .app {
-  max-width: 720px;
-  margin: 0 auto;
-  padding: 24px 20px 40px;
-}
-
-.header {
   display: flex;
-  align-items: baseline;
-  gap: 12px;
-  margin-bottom: 20px;
+  height: 100vh;
+  overflow: hidden;
+  background: var(--bg);
+  color: var(--text);
 }
 
-.header h1 {
-  font-size: 22px;
-  font-weight: 600;
-  margin: 0;
+.sidebar {
+  width: 196px;
+  flex-shrink: 0;
+  display: flex;
+  flex-direction: column;
+  padding: 18px 12px 14px;
+  background: var(--surface);
+  border-right: 1px solid var(--border);
 }
 
-.subtitle {
-  color: #888;
-  flex: 1;
-}
-
-.login-status {
+.brand {
   display: flex;
   align-items: center;
+  gap: 10px;
+  padding: 2px 6px 20px;
+}
+
+.brand-logo {
+  width: 32px;
+  height: 32px;
+  border-radius: 9px;
+  background: linear-gradient(135deg, #2563eb, #3b82f6);
+  color: #fff;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 13px;
+  font-weight: 700;
+  letter-spacing: 0.5px;
+  flex-shrink: 0;
+}
+
+.brand-name {
+  font-size: 16px;
+  font-weight: 650;
+  line-height: 1.2;
+}
+
+.brand-sub {
+  font-size: 11px;
+  color: var(--text-3);
+  white-space: nowrap;
+}
+
+.nav {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  flex: 1;
+  min-height: 0;
+}
+
+.nav-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  padding: 10px 12px;
+  border: none;
+  border-radius: 9px;
+  background: transparent;
+  color: var(--text-2);
+  font-size: 14px;
+  text-align: left;
+  cursor: pointer;
+  transition: background 0.15s, color 0.15s;
+}
+
+.nav-item:hover {
+  background: var(--surface-2);
+  color: var(--text);
+}
+
+.nav-item.active {
+  background: var(--primary-soft);
+  color: var(--primary-text);
+  font-weight: 600;
+}
+
+.nav-icon {
+  width: 18px;
+  text-align: center;
+  font-size: 14px;
+  flex-shrink: 0;
+}
+
+.nav-dot {
+  margin-left: auto;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--primary);
+  animation: pulse 1.2s ease-in-out infinite;
+}
+
+@keyframes pulse {
+  0%,
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.35;
+    transform: scale(0.8);
+  }
+}
+
+.sidebar-footer {
+  border-top: 1px solid var(--border);
+  padding-top: 12px;
+  display: flex;
+  flex-direction: column;
   gap: 8px;
 }
 
-.badge {
-  font-size: 12px;
-  padding: 2px 10px;
-  border-radius: 20px;
+.account {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 0 4px;
+  min-width: 0;
 }
 
-.badge.ok {
-  background: #e6f7e6;
-  color: #2e7d32;
+.avatar {
+  width: 30px;
+  height: 30px;
+  border-radius: 50%;
+  background: var(--primary-soft);
+  color: var(--primary-text);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 11px;
+  font-weight: 700;
+  flex-shrink: 0;
 }
 
-.badge.warn {
-  background: #fff3e0;
-  color: #e65100;
+.avatar.muted {
+  background: var(--muted-bg);
+  color: var(--muted-text);
 }
 
-.card {
-  background: #fff;
-  border-radius: 12px;
-  padding: 20px;
-  margin-bottom: 16px;
-  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.06);
+.account-info {
+  min-width: 0;
 }
 
-.card h2 {
-  font-size: 16px;
+.account-name {
+  font-size: 13px;
   font-weight: 600;
-  margin: 0 0 12px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.account-sub {
+  font-size: 11px;
+  color: var(--ok-text);
+}
+
+.account-sub.off {
+  color: var(--text-3);
+}
+
+/* ===== 主内容区 ===== */
+.main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.page-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 18px 24px 12px;
+  flex-shrink: 0;
+}
+
+.page-header h1 {
+  margin: 0;
+  font-size: 20px;
+  font-weight: 650;
+  line-height: 1.3;
+}
+
+.page-desc {
+  margin: 2px 0 0;
+  font-size: 12px;
+  color: var(--text-3);
+}
+
+.page-scroll {
+  flex: 1;
+  overflow-y: auto;
+  padding: 4px 24px 24px;
+}
+
+/* ===== 卡片 ===== */
+.card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 18px 20px;
+  margin-bottom: 14px;
+  box-shadow: var(--shadow);
+}
+
+.card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 14px;
+}
+
+.card-head h2 {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 650;
 }
 
 .hint {
-  color: #999;
+  color: var(--text-3);
+  font-size: 12.5px;
+}
+
+.empty {
+  padding: 20px;
+  text-align: center;
+  color: var(--text-3);
   font-size: 13px;
+  border: 1px dashed var(--border);
+  border-radius: 9px;
 }
 
+/* ===== 按钮 ===== */
 .btn {
-  display: inline-block;
-  padding: 8px 16px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 7px 14px;
   border-radius: 8px;
-  border: 1px solid #d0d0d0;
-  background: #fff;
+  border: 1px solid var(--border-strong);
+  background: var(--surface);
+  color: var(--text);
   cursor: pointer;
-  font-size: 14px;
-  transition: all 0.15s;
+  font-size: 13px;
+  line-height: 1.5;
+  white-space: nowrap;
+  transition: background 0.15s, border-color 0.15s, color 0.15s, opacity 0.15s;
 }
 
-.btn:hover {
-  border-color: #888;
+.btn:hover:not(:disabled) {
+  border-color: var(--text-3);
+}
+
+.btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
 }
 
 .btn.primary {
-  background: #2563eb;
-  border-color: #2563eb;
+  background: var(--primary);
+  border-color: var(--primary);
   color: #fff;
 }
 
-.btn.primary:hover {
-  background: #1d4ed8;
-}
-
-.btn.primary:disabled {
-  background: #a5b4d4;
-  border-color: #a5b4d4;
-  cursor: not-allowed;
+.btn.primary:hover:not(:disabled) {
+  background: var(--primary-hover);
+  border-color: var(--primary-hover);
 }
 
 .btn.ghost {
   background: transparent;
   border-color: transparent;
-  color: #2563eb;
+  color: var(--primary-text);
 }
 
-.btn.big {
-  width: 100%;
-  padding: 12px;
-  font-size: 15px;
+.btn.ghost:hover:not(:disabled) {
+  background: var(--primary-soft);
+  border-color: transparent;
+}
+
+.btn.danger {
+  background: var(--danger);
+  border-color: var(--danger);
+  color: #fff;
+}
+
+.btn.sm {
+  padding: 4px 10px;
+  font-size: 12px;
+  border-radius: 6px;
+}
+
+.btn.lg {
+  padding: 10px 22px;
+  font-size: 14px;
   font-weight: 500;
 }
 
+/* ===== 徽标 / 标签 ===== */
+.badge {
+  font-size: 11px;
+  line-height: 1.7;
+  padding: 1px 9px;
+  border-radius: 20px;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.badge.ok {
+  background: var(--ok-bg);
+  color: var(--ok-text);
+}
+
+.badge.warn {
+  background: var(--warn-bg);
+  color: var(--warn-text);
+}
+
+.badge.muted {
+  background: var(--muted-bg);
+  color: var(--muted-text);
+}
+
+.badge.info {
+  background: var(--primary-soft);
+  color: var(--primary-text);
+}
+
+.tag {
+  font-size: 11px;
+  line-height: 1.7;
+  padding: 1px 8px;
+  border-radius: 20px;
+  background: rgba(127, 127, 127, 0.14);
+  color: var(--text-2);
+  white-space: nowrap;
+}
+
+/* ===== 登录页 ===== */
+.login-wrap {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  overflow: auto;
+}
+
+.login-card {
+  width: 100%;
+  max-width: 380px;
+  margin: 0;
+  padding: 32px 28px;
+  text-align: center;
+}
+
+.login-badge {
+  width: 44px;
+  height: 44px;
+  margin: 0 auto 12px;
+  border-radius: 12px;
+  background: linear-gradient(135deg, #2563eb, #3b82f6);
+  color: #fff;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-weight: 700;
+  font-size: 15px;
+}
+
+.login-card h2 {
+  margin: 0 0 6px;
+  font-size: 18px;
+  font-weight: 650;
+}
+
+.login-card .hint {
+  margin: 0 0 18px;
+  text-wrap: balance;
+}
+
 .qr-box {
-  margin-top: 16px;
+  margin-top: 18px;
   display: flex;
   flex-direction: column;
   align-items: center;
@@ -1297,28 +1942,100 @@ body {
 }
 
 .qr-box img {
-  border: 1px solid #eee;
+  border: 1px solid var(--border);
   border-radius: 8px;
 }
 
 .qr-tip {
   font-size: 13px;
-  color: #666;
+  color: var(--text-2);
 }
 
 .warn-text {
-  color: #d32f2f;
+  color: var(--danger);
 }
 
+/* ===== 任务卡片列表 ===== */
+.task-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(210px, 1fr));
+  gap: 10px;
+}
+
+.task-card {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+  padding: 11px 13px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface-2);
+  color: var(--text);
+  text-align: left;
+  cursor: pointer;
+  transition: border-color 0.15s, background 0.15s, box-shadow 0.15s;
+}
+
+.task-card:hover {
+  border-color: var(--border-strong);
+}
+
+.task-card.active {
+  border-color: var(--primary);
+  background: var(--primary-soft);
+  box-shadow: inset 0 0 0 1px var(--primary);
+}
+
+.task-card.draft {
+  border-style: dashed;
+  cursor: default;
+}
+
+.task-card-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.task-card-name {
+  font-size: 13.5px;
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.task-card-path {
+  font-size: 12px;
+  color: var(--text-3);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.task-card.active .task-card-path {
+  color: var(--text-2);
+}
+
+.task-card-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-top: 3px;
+}
+
+/* ===== 表单 ===== */
 .field {
   margin-bottom: 16px;
 }
 
-.field label {
+.field > label {
   display: block;
   font-size: 13px;
   font-weight: 500;
-  color: #555;
+  color: var(--text-2);
   margin-bottom: 6px;
 }
 
@@ -1329,80 +2046,131 @@ body {
 
 .dir-row input {
   flex: 1;
-  padding: 8px 12px;
-  border: 1px solid #d0d0d0;
-  border-radius: 8px;
-  font-size: 14px;
-}
-
-.radio-group {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-
-.radio {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  cursor: pointer;
-  font-size: 14px;
-}
-
-.radio.disabled {
-  opacity: 0.5;
-  cursor: not-allowed;
-}
-
-.select-input {
-  width: 100%;
-  padding: 8px 12px;
-  border: 1px solid #d0d0d0;
-  border-radius: 8px;
-  font-size: 14px;
-  background: #fff;
-  color: #333;
-}
-
-.select-input:focus {
-  outline: none;
-  border-color: #2563eb;
-}
-
-.task-row {
-  display: flex;
-  gap: 8px;
-}
-
-.task-row .select-input {
-  flex: 1;
   min-width: 0;
-}
-
-.task-status-line {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 8px;
-  margin-top: 8px;
-}
-
-.badge.muted {
-  background: #eef0f3;
-  color: #888;
+  padding: 7px 12px;
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
+  background: var(--input-bg);
+  color: var(--text);
+  font-size: 13.5px;
 }
 
 .text-input {
   width: 100%;
-  padding: 8px 12px;
-  border: 1px solid #d0d0d0;
+  padding: 7px 12px;
+  border: 1px solid var(--border-strong);
   border-radius: 8px;
-  font-size: 14px;
+  background: var(--input-bg);
+  color: var(--text);
+  font-size: 13.5px;
 }
 
-.text-input:focus {
+.text-input:focus,
+.select-input:focus,
+.num-input:focus {
   outline: none;
-  border-color: #2563eb;
+  border-color: var(--primary);
+  box-shadow: 0 0 0 3px var(--primary-soft);
+}
+
+.select-input {
+  width: 100%;
+  padding: 7px 12px;
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
+  background: var(--input-bg);
+  color: var(--text);
+  font-size: 13.5px;
+}
+
+.direction-grid {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 8px;
+}
+
+.direction-option {
+  display: flex !important;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 9px 11px;
+  border: 1px solid var(--border-strong);
+  border-radius: 9px;
+  background: var(--surface);
+  cursor: pointer;
+  margin-bottom: 0 !important;
+  font-weight: 400 !important;
+  color: var(--text) !important;
+  transition: border-color 0.15s, background 0.15s;
+}
+
+.direction-option:hover {
+  border-color: var(--text-3);
+}
+
+.direction-option.active {
+  border-color: var(--primary);
+  background: var(--primary-soft);
+}
+
+.direction-option input {
+  margin: 3px 0 0;
+  accent-color: var(--primary);
+  flex-shrink: 0;
+}
+
+.direction-text {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.direction-title {
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.4;
+  white-space: nowrap;
+}
+
+.direction-sub {
+  font-size: 11px;
+  color: var(--text-3);
+  line-height: 1.4;
+}
+
+.checkbox-label {
+  display: flex !important;
+  align-items: center;
+  gap: 8px;
+  cursor: pointer;
+  font-size: 13.5px !important;
+  font-weight: 400 !important;
+  color: var(--text) !important;
+  margin-bottom: 0 !important;
+}
+
+.checkbox-label input {
+  accent-color: var(--primary);
+  width: 15px;
+  height: 15px;
+}
+
+.debounce-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 8px 0 4px;
+}
+
+.num-input {
+  width: 62px;
+  padding: 4px 8px;
+  border: 1px solid var(--border-strong);
+  border-radius: 6px;
+  background: var(--input-bg);
+  color: var(--text);
+  font-size: 13.5px;
+  text-align: center;
 }
 
 .exclude-box {
@@ -1412,9 +2180,9 @@ body {
   flex-wrap: wrap;
   min-height: 42px;
   padding: 8px 10px;
-  border: 1px solid #d0d0d0;
+  border: 1px solid var(--border-strong);
   border-radius: 8px;
-  background: #fafbfc;
+  background: var(--surface-2);
 }
 
 .exclude-tags {
@@ -1432,22 +2200,22 @@ body {
   max-width: 100%;
   padding: 2px 4px 2px 9px;
   border-radius: 6px;
-  background: #eef3ff;
-  color: #1d4ed8;
-  font-size: 13px;
+  background: var(--primary-soft);
+  color: var(--primary-text);
+  font-size: 12.5px;
 }
 
 .exclude-tag-text {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  max-width: 260px;
+  max-width: 240px;
 }
 
 .exclude-tag-remove {
   border: none;
   background: transparent;
-  color: #1d4ed8;
+  color: var(--primary-text);
   cursor: pointer;
   font-size: 15px;
   line-height: 1;
@@ -1456,108 +2224,143 @@ body {
 }
 
 .exclude-tag-remove:hover {
-  background: #dbe6ff;
+  background: rgba(127, 127, 127, 0.2);
 }
 
 .exclude-empty {
   flex: 1;
   align-self: center;
-  color: #999;
-  font-size: 13px;
+  color: var(--text-3);
+  font-size: 12.5px;
 }
 
-.exclude-dir-item {
-  cursor: default;
+.form-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  padding-top: 4px;
 }
 
-.exclude-dir-item .dir-name {
-  cursor: pointer;
+/* ===== 执行监控 ===== */
+.exec-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+  flex-wrap: wrap;
 }
 
-.exclude-check {
-  width: 16px;
-  height: 16px;
-  flex-shrink: 0;
-  cursor: pointer;
-  accent-color: #2563eb;
+.exec-title {
+  min-width: 0;
 }
 
-.exclude-check:disabled {
-  cursor: not-allowed;
+.exec-kicker {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 4px;
 }
 
-.exclude-covered {
+.exec-kicker-label {
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.4px;
+  color: var(--primary-text);
+  background: var(--primary-soft);
+  padding: 0 7px;
+  border-radius: 4px;
+  line-height: 1.7;
+}
+
+.exec-kicker-hint {
+  font-size: 11.5px;
+  color: var(--text-3);
+}
+
+.exec-title h2 {
+  margin: 0 0 7px;
+  font-size: 17px;
+  font-weight: 650;
+}
+
+.exec-paths {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
   font-size: 12px;
-  color: #999;
+  color: var(--text-3);
+}
+
+.path-chip {
+  max-width: 240px;
+  padding: 1px 8px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--surface-2);
+  color: var(--text-2);
+  font-family: "SF Mono", Monaco, Menlo, monospace;
+  font-size: 11.5px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.arrow {
+  color: var(--text-3);
+}
+
+.exec-actions {
+  display: flex;
+  gap: 8px;
   flex-shrink: 0;
 }
 
-.checkbox-label {
-  display: flex !important;
-  align-items: center;
-  gap: 8px;
-  cursor: pointer;
-  font-size: 14px !important;
-  color: #333 !important;
-  margin-bottom: 0 !important;
+.exec-actions .btn.primary {
+  padding: 8px 18px;
+  font-size: 13.5px;
+  font-weight: 500;
 }
 
-.debounce-row {
+.exec-status-line {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 8px;
-  margin: 8px 0 4px;
-}
-
-.num-input {
-  width: 64px;
-  padding: 5px 8px;
-  border: 1px solid #d0d0d0;
-  border-radius: 6px;
-  font-size: 14px;
-  text-align: center;
-}
-
-.btn-row {
-  display: flex;
-  gap: 8px;
-  align-items: stretch;
+  margin-top: 12px;
 }
 
 .paused-hint {
-  margin-top: 8px;
-}
-
-.btn-row .btn.primary.big {
-  flex: 1;
-}
-
-.btn.danger {
-  background: #d32f2f;
-  border-color: #d32f2f;
-  color: #fff;
+  margin-top: 10px;
+  padding: 8px 12px;
+  border-radius: 8px;
+  background: var(--warn-bg);
+  color: var(--warn-text);
+  font-size: 12.5px;
 }
 
 .progress-box {
   margin-top: 16px;
+  padding-top: 14px;
+  border-top: 1px dashed var(--border);
 }
 
 .file-progress {
   margin-bottom: 12px;
   padding-bottom: 12px;
-  border-bottom: 1px dashed #e0e0e0;
+  border-bottom: 1px dashed var(--border);
 }
 
 .progress-bar {
   height: 8px;
-  background: #eef0f3;
+  background: var(--muted-bg);
   border-radius: 4px;
   overflow: hidden;
 }
 
 .progress-fill {
   height: 100%;
-  background: #2563eb;
+  background: var(--primary);
   border-radius: 4px;
   transition: width 0.3s;
 }
@@ -1565,10 +2368,10 @@ body {
 .progress-text {
   display: flex;
   justify-content: space-between;
-  font-size: 12px;
-  color: #888;
-  margin-top: 6px;
   gap: 12px;
+  margin-top: 6px;
+  font-size: 12px;
+  color: var(--text-3);
 }
 
 .progress-text span:first-child {
@@ -1577,27 +2380,51 @@ body {
   white-space: nowrap;
 }
 
+.progress-idle {
+  margin-top: 14px;
+  padding-top: 12px;
+  border-top: 1px dashed var(--border);
+  font-size: 12.5px;
+  color: var(--text-3);
+}
+
+/* 监控页任务卡片内的进度 */
+.card-progress {
+  margin-top: 4px;
+}
+
+.card-progress-text {
+  margin-top: 4px;
+  font-size: 11px;
+  color: var(--text-3);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* 日志 */
 .logs {
-  background: #fafafa;
-  border-radius: 8px;
-  padding: 12px;
-  max-height: 240px;
+  height: 220px;
   overflow-y: auto;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--log-bg);
   font-family: "SF Mono", Monaco, Menlo, monospace;
   font-size: 12px;
 }
 
 .log-line {
-  color: #555;
+  color: var(--text-2);
   padding: 2px 0;
   word-break: break-all;
 }
 
-/* ===== 目录浏览模态框 ===== */
+/* ===== 模态框 ===== */
 .modal-mask {
   position: fixed;
   inset: 0;
-  background: rgba(0, 0, 0, 0.4);
+  background: var(--mask);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -1605,7 +2432,8 @@ body {
 }
 
 .modal {
-  background: #fff;
+  background: var(--surface);
+  color: var(--text);
   border-radius: 12px;
   width: 90%;
   max-width: 480px;
@@ -1613,7 +2441,7 @@ body {
   display: flex;
   flex-direction: column;
   overflow: hidden;
-  box-shadow: 0 8px 30px rgba(0, 0, 0, 0.2);
+  box-shadow: var(--shadow-lg);
 }
 
 .modal-header {
@@ -1621,7 +2449,7 @@ body {
   align-items: center;
   justify-content: space-between;
   padding: 16px 20px;
-  border-bottom: 1px solid #eee;
+  border-bottom: 1px solid var(--border);
 }
 
 .modal-header h3 {
@@ -1636,7 +2464,7 @@ body {
   font-size: 22px;
   line-height: 1;
   cursor: pointer;
-  color: #888;
+  color: var(--text-3);
   padding: 0 4px;
 }
 
@@ -1646,18 +2474,18 @@ body {
   flex-wrap: wrap;
   gap: 4px;
   padding: 10px 20px;
-  border-bottom: 1px solid #f0f0f0;
+  border-bottom: 1px solid var(--border);
   font-size: 13px;
 }
 
 .crumb-sep {
-  color: #ccc;
+  color: var(--text-3);
 }
 
 .crumb {
   border: none;
   background: transparent;
-  color: #2563eb;
+  color: var(--primary-text);
   cursor: pointer;
   padding: 2px 4px;
   border-radius: 4px;
@@ -1665,7 +2493,7 @@ body {
 }
 
 .crumb:hover {
-  background: #eef3ff;
+  background: var(--primary-soft);
 }
 
 .dir-list {
@@ -1684,6 +2512,7 @@ body {
   padding: 10px 12px;
   border: none;
   background: transparent;
+  color: var(--text);
   cursor: pointer;
   border-radius: 8px;
   text-align: left;
@@ -1691,11 +2520,11 @@ body {
 }
 
 .dir-item:hover {
-  background: #f2f4f7;
+  background: var(--surface-2);
 }
 
 .dir-item.up {
-  color: #888;
+  color: var(--text-3);
 }
 
 .dir-icon {
@@ -1716,20 +2545,20 @@ body {
 }
 
 .rename-btn {
-  border: 1px solid #d0d0d0;
-  background: #fff;
+  border: 1px solid var(--border-strong);
+  background: var(--surface);
+  color: var(--text-2);
   cursor: pointer;
   font-size: 12px;
   padding: 2px 8px;
   border-radius: 4px;
   line-height: 1.5;
-  color: #555;
 }
 
 .rename-btn:hover {
-  border-color: #2563eb;
-  color: #2563eb;
-  background: #eef3ff;
+  border-color: var(--primary);
+  color: var(--primary-text);
+  background: var(--primary-soft);
 }
 
 .rename-row,
@@ -1742,20 +2571,17 @@ body {
 
 .rename-input {
   flex: 1;
+  min-width: 0;
   padding: 6px 10px;
-  border: 1px solid #d0d0d0;
+  border: 1px solid var(--border-strong);
   border-radius: 6px;
+  background: var(--input-bg);
+  color: var(--text);
   font-size: 14px;
 }
 
-.btn.sm {
-  padding: 5px 10px;
-  font-size: 13px;
-  border-radius: 6px;
-}
-
 .new-dir-row {
-  border-top: 1px solid #f0f0f0;
+  border-top: 1px solid var(--border);
   padding: 12px 20px;
 }
 
@@ -1763,12 +2589,12 @@ body {
 .dir-error {
   padding: 20px;
   text-align: center;
-  color: #888;
+  color: var(--text-3);
   font-size: 13px;
 }
 
 .dir-error {
-  color: #d32f2f;
+  color: var(--danger);
 }
 
 .modal-footer {
@@ -1777,13 +2603,13 @@ body {
   justify-content: space-between;
   gap: 12px;
   padding: 14px 20px;
-  border-top: 1px solid #eee;
+  border-top: 1px solid var(--border);
 }
 
 .cur-path {
   flex: 1;
   font-size: 12px;
-  color: #888;
+  color: var(--text-3);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -1794,109 +2620,45 @@ body {
   gap: 8px;
 }
 
-@media (prefers-color-scheme: dark) {
-  :root {
-    color: #e8e8e8;
-    background-color: #1e1f22;
+/* 排除目录弹窗 */
+.exclude-dir-item {
+  cursor: default;
+}
+
+.exclude-dir-item .dir-name {
+  cursor: pointer;
+}
+
+.exclude-check {
+  width: 16px;
+  height: 16px;
+  flex-shrink: 0;
+  cursor: pointer;
+  accent-color: var(--primary);
+}
+
+.exclude-check:disabled {
+  cursor: not-allowed;
+}
+
+.exclude-covered {
+  font-size: 12px;
+  color: var(--text-3);
+  flex-shrink: 0;
+}
+
+/* ===== 窄窗口适配 ===== */
+@media (max-width: 760px) {
+  .sidebar {
+    width: 168px;
   }
-  .card {
-    background: #2a2b2f;
-    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.3);
+  .page-header,
+  .page-scroll {
+    padding-left: 16px;
+    padding-right: 16px;
   }
-  .subtitle,
-  .hint {
-    color: #888;
-  }
-  .btn {
-    background: #3a3b40;
-    border-color: #555;
-    color: #e8e8e8;
-  }
-  .btn.primary {
-    background: #2563eb;
-    border-color: #2563eb;
-  }
-  .dir-row input {
-    background: #3a3b40;
-    border-color: #555;
-    color: #e8e8e8;
-  }
-  .file-progress {
-    border-bottom-color: #444;
-  }
-  .logs {
-    background: #1a1b1e;
-  }
-  .log-line {
-    color: #bbb;
-  }
-  .badge.ok {
-    background: #1e3a1e;
-    color: #7ccf7c;
-  }
-  .badge.warn {
-    background: #3a2a10;
-    color: #e8a04c;
-  }
-  .progress-bar {
-    background: #3a3b40;
-  }
-  .modal {
-    background: #2a2b2f;
-    box-shadow: 0 8px 30px rgba(0, 0, 0, 0.5);
-  }
-  .modal-header,
-  .modal-footer {
-    border-color: #3a3b40;
-  }
-  .breadcrumb {
-    border-color: #333;
-  }
-  .crumb:hover {
-    background: #333a4d;
-  }
-  .dir-item:hover {
-    background: #33353a;
-  }
-  .modal-close {
-    color: #bbb;
-  }
-  .rename-input {
-    background: #3a3b40;
-    border-color: #555;
-    color: #e8e8e8;
-  }
-  .rename-btn {
-    background: #3a3b40;
-    border-color: #555;
-    color: #bbb;
-  }
-  .rename-btn:hover {
-    border-color: #2563eb;
-    color: #7cb3ff;
-    background: #333a4d;
-  }
-  .new-dir-row {
-    border-color: #333;
-  }
-  .text-input,
-  .num-input,
-  .select-input {
-    background: #3a3b40;
-    border-color: #555;
-    color: #e8e8e8;
-  }
-  .checkbox-label {
-    color: #e8e8e8 !important;
-  }
-  .badge.muted {
-    background: #3a3b40;
-    color: #999;
-  }
-  .btn.danger {
-    background: #b71c1c;
-    border-color: #b71c1c;
-    color: #fff;
+  .direction-grid {
+    grid-template-columns: 1fr;
   }
 }
 </style>

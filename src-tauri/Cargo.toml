@@ -1,6 +1,6 @@
 [package]
 name = "qfsync-app"
-version = "0.2.0"
+version = "0.3.0"
 description = "qfsync - 本地目录与网盘双向同步工具"
 authors = ["zcy"]
 edition = "2024"

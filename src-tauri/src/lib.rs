@@ -726,6 +726,8 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_fs::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .plugin(tauri_plugin_process::init())
         .on_window_event(|window, event| {
             // 关闭主窗口时只隐藏不退出，应用驻留顶部状态栏后台运行
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {

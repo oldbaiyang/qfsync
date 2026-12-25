@@ -3,6 +3,9 @@ import { ref, computed, watch, nextTick, onMounted, onUnmounted } from "vue";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
+import { getVersion } from "@tauri-apps/api/app";
+import { check as checkForUpdate, type Update } from "@tauri-apps/plugin-updater";
+import { relaunch } from "@tauri-apps/plugin-process";
 import QRCode from "qrcode";
 
 // ===== 类型 =====
@@ -190,6 +193,148 @@ function directionLabelOf(v: string): string {
     : v === "bidirectional"
       ? "双向同步"
       : "本地 → 网盘";
+}
+
+// ===== 版本与在线更新 =====
+type UpdatePhase =
+  | "idle"
+  | "checking"
+  | "latest"
+  | "available"
+  | "downloading"
+  | "installing"
+  | "ready"
+  | "error";
+
+const appVersion = ref("");
+const showUpdateDialog = ref(false);
+const updatePhase = ref<UpdatePhase>("idle");
+const updateInfo = ref<{ version: string; body: string; date: string } | null>(null);
+const updateError = ref("");
+const updateErrorTitle = ref("检查更新失败");
+const updateDownloaded = ref(0);
+const updateTotal = ref(0);
+const updateProgress = ref(0);
+let pendingUpdate: Update | null = null;
+
+const updateBusy = computed(
+  () => updatePhase.value === "downloading" || updatePhase.value === "installing"
+);
+
+function formatUpdateDate(s: string): string {
+  const d = new Date(s);
+  if (Number.isNaN(d.getTime())) return s;
+  return d.toLocaleString();
+}
+
+function friendlyUpdateError(msg: string): string {
+  if (/valid release JSON|404|not found/i.test(msg)) {
+    return "未找到可用的更新清单，可能尚未发布新版本，或当前网络无法访问 GitHub。";
+  }
+  if (/error sending request|timeout|timed out|dns|connect|network/i.test(msg)) {
+    return "网络连接失败，请检查网络后重试。";
+  }
+  if (/signature|verify/i.test(msg)) {
+    return `更新包校验失败：${msg}`;
+  }
+  return msg;
+}
+
+async function loadAppVersion() {
+  try {
+    appVersion.value = await getVersion();
+  } catch {
+    appVersion.value = "0.2.0";
+  }
+}
+
+async function checkUpdate() {
+  if (updatePhase.value === "checking" || updateBusy.value) return;
+  updatePhase.value = "checking";
+  updateError.value = "";
+  updateInfo.value = null;
+  updateProgress.value = 0;
+  updateDownloaded.value = 0;
+  updateTotal.value = 0;
+  if (pendingUpdate) {
+    pendingUpdate.close().catch(() => {});
+    pendingUpdate = null;
+  }
+  try {
+    const update = await checkForUpdate({ timeout: 15000 });
+    if (!update) {
+      updatePhase.value = "latest";
+      return;
+    }
+    pendingUpdate = update;
+    updateInfo.value = {
+      version: update.version,
+      body: update.body || "",
+      date: update.date || "",
+    };
+    updatePhase.value = "available";
+  } catch (e) {
+    updateErrorTitle.value = "检查更新失败";
+    updatePhase.value = "error";
+    updateError.value = friendlyUpdateError(String(e));
+  }
+}
+
+async function openUpdateDialog() {
+  showUpdateDialog.value = true;
+  if (
+    updatePhase.value === "idle" ||
+    updatePhase.value === "error" ||
+    updatePhase.value === "latest"
+  ) {
+    await checkUpdate();
+  }
+}
+
+function closeUpdateDialog() {
+  if (updateBusy.value) return; // 下载/安装中不允许关闭
+  showUpdateDialog.value = false;
+}
+
+async function installUpdate() {
+  if (!pendingUpdate || updateBusy.value) return;
+  updateError.value = "";
+  updateDownloaded.value = 0;
+  updateTotal.value = 0;
+  updateProgress.value = 0;
+  updatePhase.value = "downloading";
+  try {
+    await pendingUpdate.downloadAndInstall((event) => {
+      if (event.event === "Started") {
+        updateTotal.value = event.data.contentLength || 0;
+      } else if (event.event === "Progress") {
+        updateDownloaded.value += event.data.chunkLength;
+        if (updateTotal.value > 0) {
+          updateProgress.value = Math.min(
+            100,
+            (updateDownloaded.value / updateTotal.value) * 100
+          );
+        }
+      } else if (event.event === "Finished") {
+        updateProgress.value = 100;
+        updatePhase.value = "installing";
+      }
+    });
+    updatePhase.value = "ready";
+    addLog(`更新 v${updateInfo.value?.version || ""} 已安装，等待重启应用`);
+  } catch (e) {
+    updateErrorTitle.value = "更新失败";
+    updatePhase.value = "error";
+    updateError.value = friendlyUpdateError(String(e));
+  }
+}
+
+async function restartApp() {
+  try {
+    await relaunch();
+  } catch (e) {
+    addLog(`重启应用失败: ${e}`);
+  }
 }
 
 // ===== 登录 =====
@@ -746,6 +891,8 @@ async function pauseSync() {
 
 // ===== 生命周期 =====
 onMounted(async () => {
+  loadAppVersion();
+  checkUpdate(); // 启动时静默检查一次，有更新会在侧边栏提示
   await checkLogin();
   await loadTasks();
 
@@ -879,6 +1026,30 @@ onMounted(async () => {
       </nav>
 
       <div class="sidebar-footer">
+        <div class="sidebar-update">
+          <div class="update-line">
+            <span class="version-tag" title="当前版本">v{{ appVersion || "—" }}</span>
+            <button
+              class="link-btn"
+              :disabled="updatePhase === 'checking'"
+              @click="openUpdateDialog"
+            >
+              {{ updatePhase === "checking" ? "检查中…" : "检查更新" }}
+            </button>
+          </div>
+          <button
+            v-if="updatePhase === 'available' && updateInfo"
+            class="update-avail"
+            @click="openUpdateDialog"
+          >
+            <span class="update-avail-dot"></span>
+            发现新版本 v{{ updateInfo.version }}
+          </button>
+          <button v-else-if="updatePhase === 'ready'" class="update-avail" @click="openUpdateDialog">
+            <span class="update-avail-dot"></span>
+            更新已就绪，重启生效
+          </button>
+        </div>
         <template v-if="loggedIn">
           <div class="account">
             <span class="avatar">115</span>
@@ -1446,6 +1617,109 @@ onMounted(async () => {
         </div>
       </div>
     </div>
+
+    <!-- 软件更新弹窗 -->
+    <div v-if="showUpdateDialog" class="modal-mask" @click.self="closeUpdateDialog">
+      <div class="modal update-modal">
+        <div class="modal-header">
+          <h3>软件更新</h3>
+          <button class="modal-close" :disabled="updateBusy" @click="closeUpdateDialog">×</button>
+        </div>
+
+        <div class="update-body">
+          <div class="update-versions">
+            <div class="update-ver-item">
+              <span class="update-ver-label">当前版本</span>
+              <span class="update-ver-num">v{{ appVersion || "—" }}</span>
+            </div>
+            <template v-if="updateInfo && updatePhase !== 'checking'">
+              <span class="update-ver-arrow">→</span>
+              <div class="update-ver-item">
+                <span class="update-ver-label">最新版本</span>
+                <span class="update-ver-num primary">v{{ updateInfo.version }}</span>
+              </div>
+            </template>
+          </div>
+
+          <div v-if="updatePhase === 'checking'" class="update-status">
+            <span class="spinner"></span>
+            正在检查更新…
+          </div>
+
+          <div v-else-if="updatePhase === 'latest'" class="update-status ok">
+            ✓ 当前已是最新版本
+          </div>
+
+          <template v-else-if="updatePhase === 'available'">
+            <div class="update-status ok">发现新版本 v{{ updateInfo?.version }}</div>
+            <div v-if="updateInfo?.date" class="update-date">
+              发布时间：{{ formatUpdateDate(updateInfo.date) }}
+            </div>
+            <div v-if="updateInfo?.body" class="update-notes">
+              <div class="update-notes-title">更新说明</div>
+              <pre class="update-notes-body">{{ updateInfo.body }}</pre>
+            </div>
+            <div v-if="anySyncing" class="update-warn">
+              有任务正在同步，建议等待同步完成后再安装更新。
+            </div>
+          </template>
+
+          <template v-else-if="updatePhase === 'downloading' || updatePhase === 'installing'">
+            <div class="update-status">
+              <span v-if="updatePhase === 'downloading'" class="spinner"></span>
+              {{
+                updatePhase === "installing"
+                  ? "正在安装更新…"
+                  : updateTotal > 0
+                    ? `正在下载更新… ${updateProgress.toFixed(0)}%`
+                    : "正在下载更新…"
+              }}
+            </div>
+            <div class="progress-bar update-progress-bar">
+              <div class="progress-fill" :style="{ width: updateProgress + '%' }"></div>
+            </div>
+            <div class="update-bytes">
+              {{ formatSize(updateDownloaded)
+              }}<template v-if="updateTotal > 0"> / {{ formatSize(updateTotal) }}</template>
+            </div>
+          </template>
+
+          <template v-else-if="updatePhase === 'ready'">
+            <div class="update-status ok">✓ 更新已安装，重启应用后生效</div>
+            <div class="update-warn">重启前请确认没有正在进行的同步任务。</div>
+          </template>
+
+          <div v-else-if="updatePhase === 'error'" class="update-error">
+            <div class="update-error-title">{{ updateErrorTitle }}</div>
+            <div class="update-error-detail">{{ updateError }}</div>
+          </div>
+        </div>
+
+        <div class="modal-footer">
+          <span class="cur-path"></span>
+          <div class="footer-btns">
+            <template v-if="updatePhase === 'available'">
+              <button class="btn" @click="closeUpdateDialog">稍后</button>
+              <button class="btn primary" @click="installUpdate">立即更新</button>
+            </template>
+            <template v-else-if="updatePhase === 'ready'">
+              <button class="btn" @click="closeUpdateDialog">稍后重启</button>
+              <button class="btn primary" @click="restartApp">重启应用</button>
+            </template>
+            <template v-else-if="updatePhase === 'error' || updatePhase === 'latest'">
+              <button class="btn" @click="closeUpdateDialog">关闭</button>
+              <button class="btn primary" @click="checkUpdate">重新检查</button>
+            </template>
+            <template v-else-if="updatePhase === 'checking'">
+              <button class="btn" @click="closeUpdateDialog">关闭</button>
+            </template>
+            <template v-else>
+              <button class="btn" disabled>更新中…</button>
+            </template>
+          </div>
+        </div>
+      </div>
+    </div>
   </div>
 </template>
 
@@ -1658,6 +1932,68 @@ select {
   display: flex;
   flex-direction: column;
   gap: 8px;
+}
+
+.sidebar-update {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 0 4px 2px;
+}
+
+.update-line {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.version-tag {
+  font-size: 12px;
+  color: var(--text-3);
+  font-variant-numeric: tabular-nums;
+}
+
+.link-btn {
+  border: none;
+  background: transparent;
+  padding: 2px 4px;
+  border-radius: 5px;
+  color: var(--primary-text);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.link-btn:hover:not(:disabled) {
+  background: var(--primary-soft);
+}
+
+.link-btn:disabled {
+  color: var(--text-3);
+  cursor: default;
+}
+
+.update-avail {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  border: 1px solid var(--primary);
+  background: var(--primary-soft);
+  color: var(--primary-text);
+  font-size: 12px;
+  padding: 5px 8px;
+  border-radius: 7px;
+  cursor: pointer;
+  text-align: left;
+}
+
+.update-avail-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--primary);
+  flex-shrink: 0;
 }
 
 .account {
@@ -2421,6 +2757,156 @@ select {
 }
 
 /* ===== 模态框 ===== */
+/* 更新弹窗 */
+.update-modal {
+  max-width: 440px;
+}
+
+.update-body {
+  padding: 18px 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  overflow-y: auto;
+}
+
+.update-versions {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 12px 14px;
+  border-radius: 10px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+}
+
+.update-ver-item {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  flex: 1;
+  min-width: 0;
+}
+
+.update-ver-label {
+  font-size: 11px;
+  color: var(--text-3);
+}
+
+.update-ver-num {
+  font-size: 16px;
+  font-weight: 650;
+  font-variant-numeric: tabular-nums;
+}
+
+.update-ver-num.primary {
+  color: var(--primary-text);
+}
+
+.update-ver-arrow {
+  color: var(--text-3);
+  font-size: 14px;
+  flex-shrink: 0;
+}
+
+.update-status {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 14px;
+  color: var(--text-2);
+}
+
+.update-status.ok {
+  color: var(--ok-text);
+  font-weight: 600;
+}
+
+.spinner {
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  border: 2px solid var(--border-strong);
+  border-top-color: var(--primary);
+  animation: spin 0.8s linear infinite;
+  flex-shrink: 0;
+}
+
+@keyframes spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.update-date {
+  font-size: 12px;
+  color: var(--text-3);
+}
+
+.update-notes {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  overflow: hidden;
+}
+
+.update-notes-title {
+  padding: 8px 12px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-2);
+  background: var(--surface-2);
+  border-bottom: 1px solid var(--border);
+}
+
+.update-notes-body {
+  margin: 0;
+  padding: 10px 12px;
+  max-height: 180px;
+  overflow-y: auto;
+  font-family: inherit;
+  font-size: 13px;
+  line-height: 1.6;
+  color: var(--text-2);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.update-warn {
+  font-size: 12px;
+  color: var(--warn-text);
+  background: var(--warn-bg);
+  border-radius: 7px;
+  padding: 8px 10px;
+}
+
+.update-progress-bar {
+  margin-top: 2px;
+}
+
+.update-bytes {
+  font-size: 12px;
+  color: var(--text-3);
+  font-variant-numeric: tabular-nums;
+}
+
+.update-error {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.update-error-title {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--danger);
+}
+
+.update-error-detail {
+  font-size: 12px;
+  color: var(--text-2);
+  word-break: break-word;
+}
+
 .modal-mask {
   position: fixed;
   inset: 0;

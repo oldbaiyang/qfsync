@@ -17,6 +17,7 @@
 - [x] 本地目录监听自动同步（`notify` 事件驱动 + 防抖合并，空闲零轮询）
 - [x] 自定义排除子目录（相对同步根目录，排除项及其子树不参与同步、不触发自动同步、不列远端目录）
 - [x] 暂停同步（停止当前正在执行的同步并暂停自动同步触发，点「开始同步」重新启动）
+- [x] 版本查看与在线更新：侧边栏显示当前版本，启动时静默检查更新、支持手动检查；发现新版本可在线下载安装（minisign 签名校验 + 下载进度），重启应用后生效
 - [x] 关闭窗口后驻留系统顶部状态栏（托盘）后台运行：隐藏窗口与 Dock 图标，自动同步与同步执行器继续工作；点击状态栏图标或「显示主窗口」恢复窗口，托盘菜单可退出应用
 - [ ] 更多网盘（百度 / 阿里 / 天翼等，通过 `StorageBackend` trait 扩展）
 
@@ -68,12 +69,41 @@ pnpm install
 # 启动开发（需已配置 Rust 工具链）
 pnpm tauri dev
 
-# 构建生产版
-pnpm tauri build
+# 构建生产版（含在线更新产物，需要签名私钥）
+export TAURI_SIGNING_PRIVATE_KEY="$HOME/.tauri/qfsync.key"
+export TAURI_SIGNING_PRIVATE_KEY_PASSWORD=""
+pnpm tauri build --bundles app
 ```
 
 > 提示：Rust 工具链需在 `~/.cargo/bin`，若 `cargo` 不可用，先执行
 > `source ~/.zprofile` 或 `export PATH="$HOME/.cargo/bin:$PATH"`。
+
+## 发布与在线更新
+
+应用通过 `tauri-plugin-updater` 从 GitHub Release 的 `latest.json` 检查更新：
+`https://github.com/oldbaiyang/qfsync/releases/latest/download/latest.json`。
+
+- 签名密钥对：私钥 `~/.tauri/qfsync.key`（**不要提交到仓库，务必备份**），公钥已写入 `src-tauri/tauri.conf.json` 的 `plugins.updater.pubkey`
+- 每次发版前先修改 `package.json`、`src-tauri/Cargo.toml`、`src-tauri/tauri.conf.json` 三处版本号
+- 构建后 `src-tauri/target/release/bundle/macos/` 会生成 `qfsync.app.tar.gz` 与 `qfsync.app.tar.gz.sig`
+- 需要在 Release 中额外上传 `latest.json`（Tauri CLI 不自动生成）：
+
+```json
+{
+  "version": "0.2.0",
+  "notes": "本次更新内容",
+  "pub_date": "2026-12-25T02:35:42Z",
+  "platforms": {
+    "darwin-aarch64": {
+      "signature": "<qfsync.app.tar.gz.sig 的内容>",
+      "url": "https://github.com/oldbaiyang/qfsync/releases/download/v0.2.0/qfsync.app.tar.gz"
+    }
+  }
+}
+```
+
+- 同时上传 `qfsync.app.tar.gz` 与 `latest.json`；给新用户的首装包可继续提供 `qfsync_<version>_aarch64.app.zip`
+- 只有 `latest.json` 指向的版本号高于当前应用版本时才会触发更新；更新包签名必须与内置公钥匹配，否则会被拒绝
 
 ## 115 接口参考
 

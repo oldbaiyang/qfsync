@@ -1,6 +1,6 @@
 [package]
 name = "qfsync-app"
-version = "0.1.0"
+version = "0.2.0"
 description = "qfsync - 本地目录与网盘双向同步工具"
 authors = ["zcy"]
 edition = "2024"
@@ -39,6 +39,8 @@ async-trait = "0.1"
 uuid = { version = "1", features = ["v4"] }
 chrono = { version = "0.4", features = ["serde"] }
 notify = "7"
+tauri-plugin-updater = "2"
+tauri-plugin-process = "2"
 
 
 # Read the optimization guideline for more details: https://tauri.app/concept/size/#cargo-configuration

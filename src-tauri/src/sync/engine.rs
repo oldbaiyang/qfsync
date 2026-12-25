@@ -100,6 +100,48 @@ pub struct SyncReport {
     /// 本次同步写入/删除了本地的相对路径（用于监听自触发抑制，不序列化给前端）
     #[serde(skip)]
     pub local_writes: Vec<String>,
+    /// 逐文件变更明细（用于同步历史记录，不序列化给前端）
+    #[serde(skip)]
+    pub changes: Vec<SyncFileChange>,
+}
+
+/// 单个文件/目录的变更明细。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SyncFileChange {
+    /// 相对同步根目录的路径
+    pub path: String,
+    /// 是否为目录
+    pub is_dir: bool,
+    /// 动作代码（如 upload / download / delete_remote / conflict_keep_local）
+    pub action: String,
+    /// 结果：success / failed / skipped
+    pub status: String,
+    /// 文件大小（字节，目录为 0）
+    pub size: u64,
+    /// 失败原因（仅失败时有值）
+    pub error: Option<String>,
+}
+
+impl SyncReport {
+    /// 追加一条变更明细。
+    fn record_change(
+        &mut self,
+        path: &str,
+        is_dir: bool,
+        action: &str,
+        status: &str,
+        size: u64,
+        error: Option<String>,
+    ) {
+        self.changes.push(SyncFileChange {
+            path: path.to_string(),
+            is_dir,
+            action: action.to_string(),
+            status: status.to_string(),
+            size,
+            error,
+        });
+    }
 }
 
 /// 文件级决策结果（由 [`decide_file`] 产出，便于单测）。
@@ -475,6 +517,7 @@ impl SyncEngine {
             failed: 0,
             errors: Vec::new(),
             local_writes: Vec::new(),
+            changes: Vec::new(),
         };
 
         let total = local_tree.len() as u64;
@@ -536,12 +579,32 @@ impl SyncEngine {
                     }
                 };
 
+                let op_code = if entry.is_dir { "mkdir_remote" } else { "upload" };
                 match result {
-                    Ok(_) => report.uploaded += 1,
+                    Ok(_) => {
+                        report.uploaded += 1;
+                        report.record_change(
+                            rel,
+                            entry.is_dir,
+                            op_code,
+                            "success",
+                            if entry.is_dir { 0 } else { entry.size },
+                            None,
+                        );
+                    }
                     Err(AppError::Cancelled) => return Err(AppError::Cancelled),
                     Err(e) => {
+                        let msg = e.to_string();
                         report.failed += 1;
-                        report.errors.push(format!("{rel}: {e}"));
+                        report.record_change(
+                            rel,
+                            entry.is_dir,
+                            op_code,
+                            "failed",
+                            if entry.is_dir { 0 } else { entry.size },
+                            Some(msg.clone()),
+                        );
+                        report.errors.push(format!("{rel}: {msg}"));
                     }
                 }
             } else {
@@ -575,15 +638,29 @@ impl SyncEngine {
                 file_size: 0,
             });
             done += 1;
+            let is_dir = remote_tree.get(rel).map(|e| e.is_dir).unwrap_or(false);
+            let size = remote_tree.get(rel).map(|e| e.size).unwrap_or(0);
             match self
                 .cancellable(self.remote.delete(&self.to_remote_path(rel)))
                 .await
             {
-                Ok(_) => report.deleted += 1,
+                Ok(_) => {
+                    report.deleted += 1;
+                    report.record_change(rel, is_dir, "delete_remote", "success", size, None);
+                }
                 Err(AppError::Cancelled) => return Err(AppError::Cancelled),
                 Err(e) => {
+                    let msg = e.to_string();
                     report.failed += 1;
-                    report.errors.push(format!("{rel}: {e}"));
+                    report.record_change(
+                        rel,
+                        is_dir,
+                        "delete_remote",
+                        "failed",
+                        size,
+                        Some(msg.clone()),
+                    );
+                    report.errors.push(format!("{rel}: {msg}"));
                 }
             }
         }
@@ -607,6 +684,7 @@ impl SyncEngine {
             failed: 0,
             errors: Vec::new(),
             local_writes: Vec::new(),
+            changes: Vec::new(),
         };
 
         let total = remote_tree.len() as u64;
@@ -629,11 +707,23 @@ impl SyncEngine {
                     file_size: 0,
                 });
                 match self.cancellable(self.local.mkdir(rel)).await {
-                    Ok(_) => report.local_writes.push(rel.clone()),
+                    Ok(_) => {
+                        report.local_writes.push(rel.clone());
+                        report.record_change(rel, true, "mkdir_local", "success", 0, None);
+                    }
                     Err(AppError::Cancelled) => return Err(AppError::Cancelled),
                     Err(e) => {
+                        let msg = e.to_string();
                         report.failed += 1;
-                        report.errors.push(format!("{rel}: {e}"));
+                        report.record_change(
+                            rel,
+                            true,
+                            "mkdir_local",
+                            "failed",
+                            0,
+                            Some(msg.clone()),
+                        );
+                        report.errors.push(format!("{rel}: {msg}"));
                     }
                 }
                 continue;
@@ -692,11 +782,21 @@ impl SyncEngine {
                 Ok(_) => {
                     report.downloaded += 1;
                     report.local_writes.push(rel.clone());
+                    report.record_change(rel, false, "download", "success", entry.size, None);
                 }
                 Err(AppError::Cancelled) => return Err(AppError::Cancelled),
                 Err(e) => {
+                    let msg = e.to_string();
                     report.failed += 1;
-                    report.errors.push(format!("{rel}: {e}"));
+                    report.record_change(
+                        rel,
+                        false,
+                        "download",
+                        "failed",
+                        entry.size,
+                        Some(msg.clone()),
+                    );
+                    report.errors.push(format!("{rel}: {msg}"));
                 }
             }
         }
@@ -724,6 +824,7 @@ impl SyncEngine {
             failed: 0,
             errors: Vec::new(),
             local_writes: Vec::new(),
+            changes: Vec::new(),
         };
 
         let mut baseline: HashMap<String, BaselineEntry> =
@@ -770,6 +871,14 @@ impl SyncEngine {
 
                 if op == FileOp::ConflictSkip {
                     conflict_skipped.insert(rel.clone());
+                    report.record_change(
+                        &rel,
+                        l.is_dir,
+                        "conflict_skip",
+                        "skipped",
+                        if l.is_dir { 0 } else { l.size },
+                        None,
+                    );
                     on_progress(SyncProgress {
                         current_path: rel,
                         done,
@@ -854,6 +963,19 @@ impl SyncEngine {
                     }
                 }
 
+                let conflict_code = if local_wins {
+                    "conflict_keep_local"
+                } else {
+                    "conflict_keep_remote"
+                };
+                let conflict_is_dir = if local_wins { l.is_dir } else { r.is_dir };
+                let conflict_size = if local_wins {
+                    if l.is_dir { 0 } else { l.size }
+                } else if r.is_dir {
+                    0
+                } else {
+                    r.size
+                };
                 match result {
                     Ok(_) => {
                         resolved_any = true;
@@ -865,13 +987,30 @@ impl SyncEngine {
                             report.local_writes.push(rel.clone());
                             mutated_local = true;
                         }
+                        report.record_change(
+                            &rel,
+                            conflict_is_dir,
+                            conflict_code,
+                            "success",
+                            conflict_size,
+                            None,
+                        );
                         resolved_paths.push(rel);
                     }
                     Err(AppError::Cancelled) => return Err(AppError::Cancelled),
                     Err(e) => {
+                        let msg = e.to_string();
                         report.failed += 1;
                         failed.insert(rel.clone());
-                        report.errors.push(format!("{rel}: {e}"));
+                        report.record_change(
+                            &rel,
+                            conflict_is_dir,
+                            conflict_code,
+                            "failed",
+                            conflict_size,
+                            Some(msg.clone()),
+                        );
+                        report.errors.push(format!("{rel}: {msg}"));
                     }
                 }
             }
@@ -934,6 +1073,8 @@ impl SyncEngine {
                 }
                 FileOp::ConflictSkip => {
                     conflict_skipped.insert(rel.clone());
+                    let size = l.map(|e| e.size).unwrap_or(0);
+                    report.record_change(&rel, false, "conflict_skip", "skipped", size, None);
                     on_progress(SyncProgress {
                         current_path: rel,
                         done,
@@ -979,12 +1120,22 @@ impl SyncEngine {
                         Ok(_) => {
                             report.uploaded += 1;
                             mutated_remote = true;
+                            report.record_change(&rel, false, "upload", "success", size, None);
                         }
                         Err(AppError::Cancelled) => return Err(AppError::Cancelled),
                         Err(e) => {
+                            let msg = e.to_string();
                             report.failed += 1;
                             failed.insert(rel.clone());
-                            report.errors.push(format!("{rel}: {e}"));
+                            report.record_change(
+                                &rel,
+                                false,
+                                "upload",
+                                "failed",
+                                size,
+                                Some(msg.clone()),
+                            );
+                            report.errors.push(format!("{rel}: {msg}"));
                         }
                     }
                 }
@@ -1028,12 +1179,22 @@ impl SyncEngine {
                             report.downloaded += 1;
                             report.local_writes.push(rel.clone());
                             mutated_local = true;
+                            report.record_change(&rel, false, "download", "success", size, None);
                         }
                         Err(AppError::Cancelled) => return Err(AppError::Cancelled),
                         Err(e) => {
+                            let msg = e.to_string();
                             report.failed += 1;
                             failed.insert(rel.clone());
-                            report.errors.push(format!("{rel}: {e}"));
+                            report.record_change(
+                                &rel,
+                                false,
+                                "download",
+                                "failed",
+                                size,
+                                Some(msg.clone()),
+                            );
+                            report.errors.push(format!("{rel}: {msg}"));
                         }
                     }
                 }
@@ -1046,6 +1207,7 @@ impl SyncEngine {
                         transferred: 0,
                         file_size: 0,
                     });
+                    let size = l.map(|e| e.size).unwrap_or(0);
                     match self
                         .cancellable(self.remote.delete(&self.to_remote_path(&rel)))
                         .await
@@ -1053,12 +1215,22 @@ impl SyncEngine {
                         Ok(_) => {
                             report.deleted += 1;
                             mutated_remote = true;
+                            report.record_change(&rel, false, "delete_remote", "success", size, None);
                         }
                         Err(AppError::Cancelled) => return Err(AppError::Cancelled),
                         Err(e) => {
+                            let msg = e.to_string();
                             report.failed += 1;
                             failed.insert(rel.clone());
-                            report.errors.push(format!("{rel}: {e}"));
+                            report.record_change(
+                                &rel,
+                                false,
+                                "delete_remote",
+                                "failed",
+                                size,
+                                Some(msg.clone()),
+                            );
+                            report.errors.push(format!("{rel}: {msg}"));
                         }
                     }
                 }
@@ -1071,17 +1243,28 @@ impl SyncEngine {
                         transferred: 0,
                         file_size: 0,
                     });
+                    let size = l.map(|e| e.size).unwrap_or(0);
                     match self.cancellable(self.local.delete(&rel)).await {
                         Ok(_) => {
                             report.deleted += 1;
                             report.local_writes.push(rel.clone());
                             mutated_local = true;
+                            report.record_change(&rel, false, "delete_local", "success", size, None);
                         }
                         Err(AppError::Cancelled) => return Err(AppError::Cancelled),
                         Err(e) => {
+                            let msg = e.to_string();
                             report.failed += 1;
                             failed.insert(rel.clone());
-                            report.errors.push(format!("{rel}: {e}"));
+                            report.record_change(
+                                &rel,
+                                false,
+                                "delete_local",
+                                "failed",
+                                size,
+                                Some(msg.clone()),
+                            );
+                            report.errors.push(format!("{rel}: {msg}"));
                         }
                     }
                 }
@@ -1157,6 +1340,11 @@ impl SyncEngine {
                 transferred: 0,
                 file_size: 0,
             });
+            let dir_code = if op == DirOp::MkdirRemote {
+                "mkdir_remote"
+            } else {
+                "mkdir_local"
+            };
             match result {
                 Ok(_) => {
                     if op == DirOp::MkdirRemote {
@@ -1165,12 +1353,15 @@ impl SyncEngine {
                         report.local_writes.push(rel.clone());
                         dir_mutated_local = true;
                     }
+                    report.record_change(&rel, true, dir_code, "success", 0, None);
                 }
                 Err(AppError::Cancelled) => return Err(AppError::Cancelled),
                 Err(e) => {
+                    let msg = e.to_string();
                     report.failed += 1;
                     failed.insert(rel.clone());
-                    report.errors.push(format!("{rel}: {e}"));
+                    report.record_change(&rel, true, dir_code, "failed", 0, Some(msg.clone()));
+                    report.errors.push(format!("{rel}: {msg}"));
                 }
             }
         }
@@ -1190,7 +1381,16 @@ impl SyncEngine {
                     if !empty {
                         report.failed += 1;
                         failed.insert(rel.clone());
-                        report.errors.push(format!("{rel}: 本地目录非空，跳过删除"));
+                        let msg = format!("{rel}: 本地目录非空，跳过删除");
+                        report.record_change(
+                            &rel,
+                            true,
+                            "delete_local",
+                            "failed",
+                            0,
+                            Some("本地目录非空，跳过删除".to_string()),
+                        );
+                        report.errors.push(msg);
                         continue;
                     }
                     on_progress(SyncProgress {
@@ -1206,12 +1406,22 @@ impl SyncEngine {
                             report.deleted += 1;
                             report.local_writes.push(rel.clone());
                             dir_mutated_local = true;
+                            report.record_change(&rel, true, "delete_local", "success", 0, None);
                         }
                         Err(AppError::Cancelled) => return Err(AppError::Cancelled),
                         Err(e) => {
+                            let msg = e.to_string();
                             report.failed += 1;
                             failed.insert(rel.clone());
-                            report.errors.push(format!("{rel}: {e}"));
+                            report.record_change(
+                                &rel,
+                                true,
+                                "delete_local",
+                                "failed",
+                                0,
+                                Some(msg.clone()),
+                            );
+                            report.errors.push(format!("{rel}: {msg}"));
                         }
                     }
                 }
@@ -1222,7 +1432,16 @@ impl SyncEngine {
                     if has_children {
                         report.failed += 1;
                         failed.insert(rel.clone());
-                        report.errors.push(format!("{rel}: 远端目录非空，跳过删除"));
+                        let msg = format!("{rel}: 远端目录非空，跳过删除");
+                        report.record_change(
+                            &rel,
+                            true,
+                            "delete_remote",
+                            "failed",
+                            0,
+                            Some("远端目录非空，跳过删除".to_string()),
+                        );
+                        report.errors.push(msg);
                         continue;
                     }
                     on_progress(SyncProgress {
@@ -1240,12 +1459,22 @@ impl SyncEngine {
                         Ok(_) => {
                             report.deleted += 1;
                             dir_mutated_remote = true;
+                            report.record_change(&rel, true, "delete_remote", "success", 0, None);
                         }
                         Err(AppError::Cancelled) => return Err(AppError::Cancelled),
                         Err(e) => {
+                            let msg = e.to_string();
                             report.failed += 1;
                             failed.insert(rel.clone());
-                            report.errors.push(format!("{rel}: {e}"));
+                            report.record_change(
+                                &rel,
+                                true,
+                                "delete_remote",
+                                "failed",
+                                0,
+                                Some(msg.clone()),
+                            );
+                            report.errors.push(format!("{rel}: {msg}"));
                         }
                     }
                 }
@@ -1696,6 +1925,24 @@ mod tests {
             "world"
         );
         assert!(!store.load_pair(key).is_empty());
+        // 逐文件变更明细应记录上传与建目录
+        let has_change = |path: &str, action: &str| {
+            report
+                .changes
+                .iter()
+                .any(|c| c.path == path && c.action == action && c.status == "success")
+        };
+        assert!(has_change("a.txt", "upload"));
+        assert!(has_change("sub/b.txt", "upload"));
+        assert_eq!(
+            report
+                .changes
+                .iter()
+                .find(|c| c.path == "a.txt")
+                .map(|c| c.size),
+            Some(5)
+        );
+        assert!(report.changes.iter().all(|c| !c.is_dir || c.size == 0));
 
         // 2. 无变更再次同步：全部跳过，无任何操作
         let report = engine
@@ -1704,6 +1951,7 @@ mod tests {
             .unwrap();
         assert_eq!(report.failed, 0, "errors: {:?}", report.errors);
         assert_eq!((report.uploaded, report.downloaded, report.deleted), (0, 0, 0));
+        assert!(report.changes.is_empty(), "无变更时不应记录变更明细");
         assert_eq!(report.skipped, 2);
 
         // 3. 本地修改 → 上传

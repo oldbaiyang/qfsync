@@ -6,6 +6,7 @@
 pub mod cancel;
 pub mod engine;
 pub mod exclude;
+pub mod history;
 pub mod state;
 pub mod watcher;
 

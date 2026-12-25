@@ -5,6 +5,7 @@
 use std::sync::{Arc, Mutex};
 
 use crate::config::{AppConfig, ConfigStore, SyncStateStore, TaskStore};
+use crate::sync::history::HistoryStore;
 use crate::error::AppResult;
 use crate::pan115::TokenSet;
 use crate::sync::watcher::WatcherManager;
@@ -19,6 +20,8 @@ pub struct AppState {
     pub sync_state: Arc<SyncStateStore>,
     /// 同步任务存储
     pub tasks: TaskStore,
+    /// 同步历史记录存储
+    pub history: HistoryStore,
     /// 本地目录监听与自动同步管理
     pub watchers: WatcherManager,
 }
@@ -27,11 +30,13 @@ impl AppState {
     pub fn new(config: ConfigStore, watchers: WatcherManager) -> Self {
         let sync_state = Arc::new(SyncStateStore::new(config.data_dir()));
         let tasks = TaskStore::new(config.data_dir());
+        let history = HistoryStore::new(config.data_dir());
         Self {
             token: Mutex::new(None),
             config,
             sync_state,
             tasks,
+            history,
             watchers,
         }
     }

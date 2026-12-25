@@ -40,6 +40,37 @@ interface SyncReport {
   errors: string[];
 }
 
+interface SyncHistoryFile {
+  path: string;
+  is_dir: boolean;
+  action: string;
+  status: string;
+  size: number;
+  error: string | null;
+}
+
+interface SyncHistoryEntry {
+  id: string;
+  task_id: string;
+  task_name: string;
+  local_path: string;
+  remote_path: string;
+  direction: string;
+  trigger: string;
+  started_at: number;
+  finished_at: number;
+  status: string;
+  uploaded: number;
+  downloaded: number;
+  deleted: number;
+  skipped: number;
+  conflicts: number;
+  failed: number;
+  summary: string;
+  error: string | null;
+  files: SyncHistoryFile[];
+}
+
 // ===== 状态 =====
 const loggedIn = ref(false);
 const userId = ref("");
@@ -67,8 +98,8 @@ const taskStatuses = ref<Record<string, WatcherStatus>>({});
 const deleteArmed = ref(false);
 let deleteTimer: number | null = null;
 
-// 当前页面：任务配置 / 执行监控
-const page = ref<"config" | "monitor">("config");
+// 当前页面：任务配置 / 执行监控 / 同步历史
+const page = ref<"config" | "monitor" | "history">("config");
 // 手动触发同步但后端尚未推送 syncing 状态的任务（避免按钮闪烁）
 const manualSyncing = ref<Record<string, boolean>>({});
 
@@ -193,6 +224,138 @@ function directionLabelOf(v: string): string {
     : v === "bidirectional"
       ? "双向同步"
       : "本地 → 网盘";
+}
+
+// ===== 同步历史 =====
+const history = ref<SyncHistoryEntry[]>([]);
+const historyLoading = ref(false);
+const historyTaskFilter = ref("");
+const historyStatusFilter = ref("");
+const historyExpanded = ref<Record<string, boolean>>({});
+const clearHistoryArmed = ref(false);
+let clearHistoryTimer: number | null = null;
+
+const pageTitle = computed(() =>
+  page.value === "config" ? "任务配置" : page.value === "monitor" ? "执行监控" : "同步历史"
+);
+const pageDesc = computed(() =>
+  page.value === "config"
+    ? "管理同步任务：本地目录、网盘目录、同步方向与自动同步规则"
+    : page.value === "monitor"
+      ? "查看任务运行状态，开始 / 暂停同步并查看实时进度与日志"
+      : "查看每次同步的时间、目录、方向、状态与文件明细"
+);
+
+const historyTaskOptions = computed(() => {
+  const map = new Map<string, string>();
+  for (const e of history.value) {
+    if (e.task_id && !map.has(e.task_id)) map.set(e.task_id, e.task_name || "未命名任务");
+  }
+  return Array.from(map, ([id, name]) => ({ id, name }));
+});
+
+const filteredHistory = computed(() =>
+  history.value.filter((e) => {
+    if (historyTaskFilter.value && e.task_id !== historyTaskFilter.value) return false;
+    if (historyStatusFilter.value && e.status !== historyStatusFilter.value) return false;
+    return true;
+  })
+);
+
+async function loadHistory() {
+  if (!loggedIn.value) return;
+  historyLoading.value = true;
+  try {
+    history.value = await invoke<SyncHistoryEntry[]>("list_sync_history", { limit: 200 });
+  } catch (e) {
+    addLog(`加载同步历史失败: ${e}`);
+  } finally {
+    historyLoading.value = false;
+  }
+}
+
+function historyStatusLabel(status: string): string {
+  return status === "success"
+    ? "成功"
+    : status === "partial"
+      ? "部分失败"
+      : status === "cancelled"
+        ? "已暂停"
+        : status === "failed"
+          ? "失败"
+          : status;
+}
+
+function historyStatusClass(status: string): string {
+  return status === "success"
+    ? "ok"
+    : status === "partial"
+      ? "warn"
+      : status === "cancelled"
+        ? "muted"
+        : "danger";
+}
+
+function historyActionLabel(action: string): string {
+  switch (action) {
+    case "upload":
+      return "上传";
+    case "download":
+      return "下载";
+    case "delete_remote":
+      return "删除远端";
+    case "delete_local":
+      return "删除本地";
+    case "mkdir_remote":
+      return "创建远端目录";
+    case "mkdir_local":
+      return "创建本地目录";
+    case "conflict_keep_local":
+      return "冲突→本地";
+    case "conflict_keep_remote":
+      return "冲突→远端";
+    case "conflict_skip":
+      return "冲突跳过";
+    default:
+      return action;
+  }
+}
+
+function historyFileBadgeClass(status: string): string {
+  return status === "failed" ? "danger" : status === "skipped" ? "muted" : "ok";
+}
+
+function toggleHistoryExpand(id: string) {
+  historyExpanded.value = { ...historyExpanded.value, [id]: !historyExpanded.value[id] };
+}
+
+function formatDuration(start: number, end: number): string {
+  const d = Math.max(0, end - start);
+  if (d < 60) return `${d} 秒`;
+  const m = Math.floor(d / 60);
+  if (m < 60) return `${m} 分 ${d % 60} 秒`;
+  return `${Math.floor(m / 60)} 小时 ${m % 60} 分`;
+}
+
+async function clearHistory() {
+  if (!clearHistoryArmed.value) {
+    clearHistoryArmed.value = true;
+    if (clearHistoryTimer) clearTimeout(clearHistoryTimer);
+    clearHistoryTimer = window.setTimeout(() => {
+      clearHistoryArmed.value = false;
+    }, 3000);
+    return;
+  }
+  if (clearHistoryTimer) clearTimeout(clearHistoryTimer);
+  clearHistoryArmed.value = false;
+  try {
+    await invoke("clear_sync_history");
+    history.value = [];
+    historyExpanded.value = {};
+    addLog("已清空同步历史");
+  } catch (e) {
+    addLog(`清空同步历史失败: ${e}`);
+  }
 }
 
 // ===== 版本与在线更新 =====
@@ -895,6 +1058,7 @@ onMounted(async () => {
   checkUpdate(); // 启动时静默检查一次，有更新会在侧边栏提示
   await checkLogin();
   await loadTasks();
+  if (loggedIn.value) await loadHistory();
 
   // 监听同步进度事件（按任务分别记录，支持同时查看多个任务的进度）
   const unlistenProgress = await listen<{
@@ -975,12 +1139,26 @@ onMounted(async () => {
     if (!p.syncing) clearTaskProgress(p.task_id);
   });
 
+  // 同步历史更新事件：实时插入最新记录
+  const unlistenHistory = await listen<SyncHistoryEntry>("sync-history-updated", (event) => {
+    const entry = event.payload;
+    history.value = [entry, ...history.value.filter((e) => e.id !== entry.id)].slice(0, 200);
+  });
+
+  // 切换到同步历史页时刷新一次
+  const stopPageWatch = watch(page, (p) => {
+    if (p === "history") loadHistory();
+  });
+
   onUnmounted(() => {
     unlistenProgress();
     unlistenFinished();
     unlistenStatus();
+    unlistenHistory();
+    stopPageWatch();
     stopPolling();
     if (deleteTimer) clearTimeout(deleteTimer);
+    if (clearHistoryTimer) clearTimeout(clearHistoryTimer);
   });
 });
 </script>
@@ -1015,6 +1193,14 @@ onMounted(async () => {
             <span class="nav-icon">▶</span>
             <span>执行监控</span>
             <span v-if="anySyncing" class="nav-dot" title="有任务正在同步"></span>
+          </button>
+          <button
+            class="nav-item"
+            :class="{ active: page === 'history' }"
+            @click="page = 'history'"
+          >
+            <span class="nav-icon">🕘</span>
+            <span>同步历史</span>
           </button>
         </template>
         <template v-else>
@@ -1102,14 +1288,8 @@ onMounted(async () => {
       <template v-else>
         <header class="page-header">
           <div>
-            <h1>{{ page === "config" ? "任务配置" : "执行监控" }}</h1>
-            <p class="page-desc">
-              {{
-                page === "config"
-                  ? "管理同步任务：本地目录、网盘目录、同步方向与自动同步规则"
-                  : "查看任务运行状态，开始 / 暂停同步并查看实时进度与日志"
-              }}
-            </p>
+            <h1>{{ pageTitle }}</h1>
+            <p class="page-desc">{{ pageDesc }}</p>
           </div>
           <span v-if="page === 'config'" class="badge" :class="statusClass">{{ statusText }}</span>
         </header>
@@ -1314,7 +1494,7 @@ onMounted(async () => {
         </div>
 
         <!-- ========== 页面二：执行监控 ========== -->
-        <div v-else class="page-scroll">
+        <div v-else-if="page === 'monitor'" class="page-scroll">
           <!-- 任务切换卡片（tab） -->
           <section class="card">
             <div class="card-head">
@@ -1474,6 +1654,125 @@ onMounted(async () => {
             <div ref="logsEl" class="logs">
               <div v-for="(line, i) in logs" :key="i" class="log-line">{{ line }}</div>
               <div v-if="logs.length === 0" class="hint">暂无日志</div>
+            </div>
+          </section>
+        </div>
+
+        <!-- ========== 页面三：同步历史 ========== -->
+        <div v-else class="page-scroll">
+          <section class="card">
+            <div class="card-head history-head">
+              <div>
+                <h2>同步记录</h2>
+                <span class="hint">共 {{ history.length }} 条 · 保留最近 200 次同步</span>
+              </div>
+              <div class="history-tools">
+                <select v-model="historyTaskFilter" class="history-select" title="按任务筛选">
+                  <option value="">全部任务</option>
+                  <option v-for="o in historyTaskOptions" :key="o.id" :value="o.id">
+                    {{ o.name }}
+                  </option>
+                </select>
+                <select v-model="historyStatusFilter" class="history-select" title="按状态筛选">
+                  <option value="">全部状态</option>
+                  <option value="success">成功</option>
+                  <option value="partial">部分失败</option>
+                  <option value="failed">失败</option>
+                  <option value="cancelled">已暂停</option>
+                </select>
+                <button
+                  class="btn ghost sm"
+                  :disabled="historyLoading"
+                  @click="loadHistory"
+                >
+                  {{ historyLoading ? "刷新中…" : "刷新" }}
+                </button>
+                <button
+                  class="btn sm"
+                  :class="{ danger: clearHistoryArmed }"
+                  :disabled="history.length === 0"
+                  @click="clearHistory"
+                >
+                  {{ clearHistoryArmed ? "确认清空？" : "清空记录" }}
+                </button>
+              </div>
+            </div>
+
+            <div v-if="historyLoading && history.length === 0" class="empty">正在加载同步历史…</div>
+            <div v-else-if="history.length === 0" class="empty">
+              暂无同步历史，执行一次同步后会自动记录在这里
+            </div>
+            <div v-else-if="filteredHistory.length === 0" class="empty">
+              没有符合筛选条件的记录
+            </div>
+            <div v-else class="history-list">
+              <article v-for="e in filteredHistory" :key="e.id" class="history-item">
+                <div class="history-row" @click="toggleHistoryExpand(e.id)">
+                  <div class="history-main">
+                    <div class="history-line1">
+                      <span class="badge" :class="historyStatusClass(e.status)">
+                        {{ historyStatusLabel(e.status) }}
+                      </span>
+                      <span class="history-task">{{ e.task_name || "未命名任务" }}</span>
+                      <span class="tag">{{ directionLabelOf(e.direction) }}</span>
+                      <span class="tag">{{ e.trigger === "auto" ? "自动同步" : "手动同步" }}</span>
+                      <span class="history-time">{{ formatTime(e.started_at) }}</span>
+                      <span class="history-duration">
+                        耗时 {{ formatDuration(e.started_at, e.finished_at) }}
+                      </span>
+                    </div>
+                    <div class="history-paths">
+                      <span class="path-chip" :title="e.local_path">{{ e.local_path }}</span>
+                      <span class="arrow">↔</span>
+                      <span class="path-chip" :title="e.remote_path">
+                        {{ e.remote_path || "网盘根目录" }}
+                      </span>
+                    </div>
+                    <div class="history-summary">
+                      <span v-if="e.uploaded">上传 {{ e.uploaded }}</span>
+                      <span v-if="e.downloaded">下载 {{ e.downloaded }}</span>
+                      <span v-if="e.deleted">删除 {{ e.deleted }}</span>
+                      <span v-if="e.skipped">跳过 {{ e.skipped }}</span>
+                      <span v-if="e.conflicts">冲突 {{ e.conflicts }}</span>
+                      <span v-if="e.failed" class="danger-text">失败 {{ e.failed }}</span>
+                      <span
+                        v-if="
+                          !e.uploaded &&
+                          !e.downloaded &&
+                          !e.deleted &&
+                          !e.skipped &&
+                          !e.conflicts &&
+                          !e.failed
+                        "
+                        class="hint"
+                      >
+                        {{ e.summary || "无变更" }}
+                      </span>
+                    </div>
+                    <div v-if="e.error && e.status !== 'cancelled'" class="history-error">{{ e.error }}</div>
+                  </div>
+                  <div class="history-side">
+                    <span class="history-files-count">{{ e.files.length }} 个变更</span>
+                    <button class="btn ghost sm" type="button" @click.stop="toggleHistoryExpand(e.id)">
+                      {{ historyExpanded[e.id] ? "收起" : "明细" }}
+                    </button>
+                  </div>
+                </div>
+
+                <div v-if="historyExpanded[e.id]" class="history-files">
+                  <div v-if="e.files.length === 0" class="hint">本次同步没有文件级变更明细</div>
+                  <div v-for="(f, i) in e.files" :key="i" class="history-file">
+                    <span class="badge" :class="historyFileBadgeClass(f.status)">
+                      {{ historyActionLabel(f.action) }}
+                    </span>
+                    <span class="history-file-path" :title="f.path">
+                      {{ f.path }}<template v-if="f.is_dir">/</template>
+                    </span>
+                    <span v-if="f.size > 0" class="history-file-size">{{ formatSize(f.size) }}</span>
+                    <span v-if="f.error" class="history-file-error" :title="f.error">{{ f.error }}</span>
+                  </div>
+                </div>
+              </article>
             </div>
           </section>
         </div>
@@ -1746,6 +2045,8 @@ onMounted(async () => {
   --primary-soft: #eef3ff;
   --primary-text: #1d4ed8;
   --danger: #d32f2f;
+  --danger-bg: #fdecec;
+  --danger-text: #c62828;
   --ok-bg: #e6f7e6;
   --ok-text: #2e7d32;
   --warn-bg: #fff3e0;
@@ -1774,6 +2075,8 @@ onMounted(async () => {
     --primary-soft: #2a3550;
     --primary-text: #8ab4ff;
     --danger: #b71c1c;
+    --danger-bg: #3a1e1e;
+    --danger-text: #ff8a80;
     --ok-bg: #1e3a1e;
     --ok-text: #7ccf7c;
     --warn-bg: #3a2a10;
@@ -2214,6 +2517,11 @@ select {
 .badge.info {
   background: var(--primary-soft);
   color: var(--primary-text);
+}
+
+.badge.danger {
+  background: var(--danger-bg);
+  color: var(--danger-text);
 }
 
 .tag {
@@ -2739,6 +3047,183 @@ select {
 }
 
 /* 日志 */
+/* ===== 同步历史 ===== */
+.history-head {
+  flex-wrap: wrap;
+  align-items: flex-end;
+}
+
+.history-tools {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.history-select {
+  height: 30px;
+  padding: 0 26px 0 10px;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  background: var(--input-bg);
+  color: var(--text);
+  font-size: 12.5px;
+  font-family: inherit;
+  cursor: pointer;
+  max-width: 180px;
+}
+
+.history-select:focus {
+  outline: none;
+  border-color: var(--primary);
+}
+
+.history-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.history-item {
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface-2);
+  overflow: hidden;
+}
+
+.history-row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 14px;
+  cursor: pointer;
+}
+
+.history-row:hover {
+  background: rgba(127, 127, 127, 0.06);
+}
+
+.history-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.history-line1 {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.history-task {
+  font-size: 13.5px;
+  font-weight: 650;
+  color: var(--text);
+}
+
+.history-time {
+  margin-left: auto;
+  font-size: 12px;
+  color: var(--text-2);
+  font-variant-numeric: tabular-nums;
+}
+
+.history-duration {
+  font-size: 12px;
+  color: var(--text-3);
+  font-variant-numeric: tabular-nums;
+}
+
+.history-paths {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: 12px;
+}
+
+.history-summary {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  font-size: 12px;
+  color: var(--text-2);
+  font-variant-numeric: tabular-nums;
+}
+
+.danger-text {
+  color: var(--danger-text);
+}
+
+.history-error {
+  font-size: 12px;
+  color: var(--danger-text);
+  word-break: break-word;
+}
+
+.history-side {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.history-files-count {
+  font-size: 12px;
+  color: var(--text-3);
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+.history-files {
+  border-top: 1px dashed var(--border);
+  padding: 8px 14px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  max-height: 260px;
+  overflow-y: auto;
+  background: var(--surface);
+}
+
+.history-file {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  min-width: 0;
+}
+
+.history-file-path {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text);
+  font-family: "SF Mono", Monaco, Menlo, monospace;
+  font-size: 11.5px;
+}
+
+.history-file-size {
+  color: var(--text-3);
+  font-variant-numeric: tabular-nums;
+  flex-shrink: 0;
+}
+
+.history-file-error {
+  color: var(--danger-text);
+  flex-shrink: 0;
+  max-width: 42%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .logs {
   height: 220px;
   overflow-y: auto;
@@ -3145,6 +3630,13 @@ select {
   }
   .direction-grid {
     grid-template-columns: 1fr;
+  }
+  .history-tools {
+    width: 100%;
+  }
+  .history-side {
+    flex-direction: column;
+    align-items: flex-end;
   }
 }
 </style>

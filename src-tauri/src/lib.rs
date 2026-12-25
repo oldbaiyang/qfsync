@@ -21,7 +21,8 @@ use backend::StorageBackend;
 use config::{ConfigStore, SyncTask};
 use error::{AppError, AppResult};
 use pan115::{auth, DeviceCode, Pan115Client, QrStatus};
-use sync::engine::SyncProgress;
+use sync::engine::{SyncDirection, SyncProgress};
+use sync::history::SyncHistoryEntry;
 use sync::state::AppState;
 use sync::watcher::{SyncRequest, SyncTrigger, WatcherManager, WatcherStatus};
 use sync::{SyncEngine, SyncReport};
@@ -241,6 +242,22 @@ async fn run_task_sync(
         .map_err(|_| AppError::Other("同步任务被中断".to_string()))?
 }
 
+/// 列出同步历史记录（最新在前），可按任务过滤并限制条数。
+#[tauri::command]
+async fn list_sync_history(
+    state: tauri::State<'_, Arc<AppState>>,
+    task_id: Option<String>,
+    limit: Option<usize>,
+) -> AppResult<Vec<SyncHistoryEntry>> {
+    Ok(state.history.list(task_id.as_deref(), limit))
+}
+
+/// 清空全部同步历史记录。
+#[tauri::command]
+async fn clear_sync_history(state: tauri::State<'_, Arc<AppState>>) -> AppResult<()> {
+    state.history.clear()
+}
+
 /// 把同步报告格式化为一行摘要。
 fn format_report(report: &SyncReport) -> String {
     format!(
@@ -312,6 +329,8 @@ async fn execute_task_sync(
     let status = state.watchers.set_syncing(task_id, true);
     emit_status(app, task_id, &status);
 
+    let task_snapshot = state.tasks.get(task_id);
+    let started_at = chrono::Utc::now().timestamp();
     let result = execute_task_sync_inner(app, state, task_id).await;
     let now = chrono::Utc::now().timestamp();
 
@@ -383,6 +402,50 @@ async fn execute_task_sync(
             );
         }
     }
+
+    // 写入同步历史（记录时间、目录、方向、状态与文件明细），并通知前端刷新
+    let entry = {
+        let (task_name, local_path, remote_path, direction) = match &task_snapshot {
+            Some(t) => (
+                t.name.clone(),
+                t.local_path.clone(),
+                t.remote_path.clone(),
+                t.direction,
+            ),
+            None => (
+                String::new(),
+                String::new(),
+                String::new(),
+                SyncDirection::LocalToRemote,
+            ),
+        };
+        let trigger_str = match trigger {
+            SyncTrigger::Manual => "manual",
+            SyncTrigger::Auto => "auto",
+        };
+        let (report_opt, cancelled, error) = match &result {
+            Ok(r) => (Some(r), false, None),
+            Err(AppError::Cancelled) => (None, true, Some("同步已暂停".to_string())),
+            Err(e) => (None, false, Some(e.to_string())),
+        };
+        SyncHistoryEntry::from_result(
+            task_id,
+            &task_name,
+            &local_path,
+            &remote_path,
+            direction,
+            trigger_str,
+            started_at,
+            now,
+            report_opt,
+            cancelled,
+            error,
+        )
+    };
+    if let Err(e) = state.history.add(entry.clone()) {
+        eprintln!("[history] 保存同步历史失败: {e}");
+    }
+    let _ = app.emit("sync-history-updated", entry);
 
     let status = state.watchers.set_syncing(task_id, false);
     emit_status(app, task_id, &status);
@@ -787,6 +850,8 @@ pub fn run() {
             pause_task,
             resume_task,
             run_task_sync,
+            list_sync_history,
+            clear_sync_history,
             list_local_dirs,
             pan115_list,
             pan115_mkdir,

@@ -717,6 +717,7 @@ mod tests {
                 failed: 0,
                 errors: Vec::new(),
                 local_writes: Vec::new(),
+                changes: Vec::new(),
             }));
         }
 

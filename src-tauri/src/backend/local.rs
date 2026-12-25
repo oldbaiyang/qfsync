@@ -130,12 +130,21 @@ impl StorageBackend for LocalBackend {
         Ok(())
     }
 
-    async fn download(&self, remote_path: &str, local_path: &Path) -> AppResult<()> {
+    async fn download(
+        &self,
+        remote_path: &str,
+        local_path: &Path,
+        on_progress: Option<&crate::backend::ProgressCallback<'_>>,
+    ) -> AppResult<()> {
         let src = self.resolve(remote_path)?;
         if let Some(parent) = local_path.parent() {
             std::fs::create_dir_all(parent).map_err(AppError::Io)?;
         }
+        let size = std::fs::metadata(&src).map(|m| m.len()).unwrap_or(0);
         std::fs::copy(&src, local_path).map_err(AppError::Io)?;
+        if let Some(cb) = on_progress {
+            cb(size, size);
+        }
         Ok(())
     }
 

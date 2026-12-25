@@ -750,6 +750,9 @@ pub fn run() {
                 .path()
                 .app_data_dir()
                 .unwrap_or_else(|_| std::path::PathBuf::from("."));
+            // 上传分片断点续传状态目录（启动时顺带清理过期断点）
+            pan115::resume::set_resume_dir(data_dir.join("upload_resume"));
+            pan115::resume::cleanup_old(30);
             let store = ConfigStore::new(data_dir);
 
             // 同步请求通道：监听器与手动同步命令都通过它提交给中央执行器

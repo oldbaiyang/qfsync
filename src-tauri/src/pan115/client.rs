@@ -3,11 +3,14 @@
 //! 封装官方开放接口的文件操作（列目录、建目录、上传、下载、删除、移动），
 //! 鉴权使用 Bearer access_token。
 
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde::Serialize;
 
 use super::auth::{refresh_token, TokenSet};
+use super::resume;
 use crate::error::{AppError, AppResult};
 
 /// 开放接口基地址。
@@ -383,16 +386,171 @@ impl Pan115Client {
             .ok_or_else(|| AppError::Pan115(format!("获取下载链接失败: {body}")))
     }
 
-    /// 下载指定 URL 的内容到字节。
-    pub async fn download_bytes(&self, url: &str) -> AppResult<Vec<u8>> {
-        let resp = self.client.get(url).send().await?;
-        let bytes = resp.bytes().await?;
-        Ok(bytes.to_vec())
+    /// 下载 URL 内容到本地文件，支持字节级断点续传。
+    ///
+    /// - 先写入同目录隐藏临时文件 `.<文件名>.qfsync.part`，完成后重命名为目标文件；
+    /// - 临时文件旁保存 `.meta`（远端大小 + 版本标识），远端文件变化时自动作废旧进度；
+    /// - 若已有部分数据，使用 `Range: bytes=<offset>-` 请求剩余字节；
+    ///   服务端不支持 Range（返回 200）时自动从头写入。
+    pub async fn download_to_file(
+        &self,
+        url: &str,
+        local_path: &Path,
+        expected_size: u64,
+        version_key: &str,
+        on_progress: Option<&crate::backend::ProgressCallback<'_>>,
+    ) -> AppResult<()> {
+        if let Some(parent) = local_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let part_path = download_part_path(local_path);
+        let meta_path = download_meta_path(local_path);
+
+        // 校验已有临时文件是否属于当前远端文件
+        let mut offset = std::fs::metadata(&part_path).map(|m| m.len()).unwrap_or(0);
+        if offset > 0 {
+            let meta_ok = std::fs::read_to_string(&meta_path)
+                .ok()
+                .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+                .map(|m| {
+                    m.get("size").and_then(|v| v.as_u64()) == Some(expected_size)
+                        && m.get("version").and_then(|v| v.as_str()) == Some(version_key)
+                })
+                .unwrap_or(false);
+            if !meta_ok || (expected_size > 0 && offset > expected_size) {
+                // 远端文件已变化或进度不可信，丢弃旧分片
+                let _ = std::fs::remove_file(&part_path);
+                let _ = std::fs::remove_file(&meta_path);
+                offset = 0;
+            }
+        }
+        if expected_size > 0 && offset == expected_size {
+            replace_file(&part_path, local_path)?;
+            let _ = std::fs::remove_file(&meta_path);
+            if let Some(cb) = on_progress {
+                cb(expected_size, expected_size);
+            }
+            return Ok(());
+        }
+
+        if offset == 0 {
+            let meta = serde_json::json!({ "size": expected_size, "version": version_key });
+            if let Err(e) = std::fs::write(&meta_path, meta.to_string()) {
+                eprintln!("[download] 写入断点元信息失败: {e}");
+            }
+        }
+        if let Some(cb) = on_progress {
+            cb(offset, expected_size);
+        }
+
+        let mut attempt = 0u32;
+        loop {
+            attempt += 1;
+            let mut req = self.client.get(url);
+            if offset > 0 {
+                req = req.header(reqwest::header::RANGE, format!("bytes={offset}-"));
+            }
+            let mut resp = req.send().await?;
+            let status = resp.status();
+
+            if offset > 0 && status == reqwest::StatusCode::PARTIAL_CONTENT {
+                // 校验远端总大小，防止远端文件被替换后拼接出错
+                if let Some(total) = content_range_total(&resp) {
+                    if expected_size > 0 && total != expected_size {
+                        let _ = std::fs::remove_file(&part_path);
+                        let _ = std::fs::remove_file(&meta_path);
+                        offset = 0;
+                        if attempt < 2 {
+                            continue;
+                        }
+                        return Err(AppError::Sync(format!(
+                            "远端文件大小已变化（期望 {expected_size}，实际 {total}），请重新同步"
+                        )));
+                    }
+                }
+            } else if offset > 0 && status == reqwest::StatusCode::RANGE_NOT_SATISFIABLE {
+                // 本地进度超出远端范围，丢弃后从头下载
+                let _ = std::fs::remove_file(&part_path);
+                let _ = std::fs::remove_file(&meta_path);
+                offset = 0;
+                if attempt < 2 {
+                    continue;
+                }
+                return Err(AppError::Sync("下载续传位置无效，请重新同步".to_string()));
+            } else if offset > 0 && status == reqwest::StatusCode::OK {
+                // 服务端不支持 Range，忽略已有进度，从头写入
+                offset = 0;
+            } else if !status.is_success() {
+                let body = resp.text().await.unwrap_or_default();
+                return Err(AppError::Other(format!("下载失败 (HTTP {status}): {body}")));
+            }
+
+            let mut file = if offset > 0 {
+                std::fs::OpenOptions::new().append(true).open(&part_path)?
+            } else {
+                std::fs::File::create(&part_path)?
+            };
+            let mut transferred = offset;
+            let mut last_reported = transferred;
+            loop {
+                match resp.chunk().await {
+                    Ok(Some(chunk)) => {
+                        file.write_all(&chunk)?;
+                        transferred += chunk.len() as u64;
+                        if let Some(cb) = on_progress {
+                            if transferred - last_reported >= 256 * 1024 {
+                                cb(transferred, expected_size);
+                                last_reported = transferred;
+                            }
+                        }
+                    }
+                    Ok(None) => break,
+                    Err(e) => {
+                        let _ = file.flush();
+                        if let Some(cb) = on_progress {
+                            cb(transferred, expected_size);
+                        }
+                        return Err(AppError::Other(format!(
+                            "下载中断（已保存 {transferred}/{expected_size} 字节，重试可续传）: {e}"
+                        )));
+                    }
+                }
+            }
+            file.flush()?;
+            drop(file);
+
+            if expected_size > 0 && transferred != expected_size {
+                if transferred < expected_size {
+                    if let Some(cb) = on_progress {
+                        cb(transferred, expected_size);
+                    }
+                    return Err(AppError::Other(format!(
+                        "下载不完整（{transferred}/{expected_size} 字节），已保存进度，重试可续传"
+                    )));
+                }
+                let _ = std::fs::remove_file(&part_path);
+                let _ = std::fs::remove_file(&meta_path);
+                return Err(AppError::Other(format!(
+                    "下载数据超出预期大小（{transferred}/{expected_size} 字节），已丢弃"
+                )));
+            }
+            replace_file(&part_path, local_path)?;
+            let _ = std::fs::remove_file(&meta_path);
+            if let Some(cb) = on_progress {
+                let total = if expected_size > 0 { expected_size } else { transferred };
+                cb(total, total);
+            }
+            return Ok(());
+        }
     }
 
     /// 上传文件到指定目录。
     ///
-    /// 流程：初始化（秒传 / 二次验证）→ 若需真实上传则走 OSS 直传（小文件 PutObject / 大文件分片）。
+    /// 流程：
+    /// 1. 若存在同一文件（目标目录 + 文件名 + 大小 + 修改时间）的分片断点，先尝试续传：
+    ///    向 OSS 查询已上传分片，跳过它们，只补缺失分片；
+    /// 2. 否则重新初始化（秒传 / 二次验证）→ OSS 直传（小文件 PutObject / 大文件分片）。
+    ///    分片上传会把 uploadId 与已完成分片持久化，中断后下次自动续传。
     pub async fn upload(
         &self,
         local_path: &std::path::Path,
@@ -405,13 +563,60 @@ impl Pan115Client {
             .ok_or_else(|| AppError::Other("无效文件名".to_string()))?
             .to_string();
 
-        let size = std::fs::metadata(local_path)?.len();
-        // 115 要求 SHA1 大写：fileid 为整文件 SHA1，preid 为前 128KB 的 SHA1
+        let meta = std::fs::metadata(local_path)?;
+        let size = meta.len();
+        let mtime_ns = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0);
+        let resume_key = resume::key(cid, &file_name, size, mtime_ns);
+
+        // 1. 先尝试从上次中断的分片断点续传（大文件分片上传才会写入断点状态）
+        if let Some(state) = resume::load(&resume_key) {
+            let same_file = state.file_size == size
+                && state.file_mtime_ns == mtime_ns
+                && state.cid == cid
+                && state.file_name == file_name;
+            if same_file {
+                let cred = self.fetch_sts_cred().await?;
+                let target = super::oss::OssTarget {
+                    bucket: state.bucket.clone(),
+                    object: state.object.clone(),
+                    callback: state.callback.clone(),
+                    callback_var: state.callback_var.clone(),
+                };
+                match super::oss::resume_multipart(
+                    &self.client,
+                    &cred,
+                    &target,
+                    &state,
+                    local_path,
+                    size,
+                    &resume_key,
+                    on_progress,
+                )
+                .await
+                {
+                    Ok(true) => return Ok(()),
+                    Ok(false) => {
+                        // 断点已失效（uploadId 不存在等），丢弃后重新上传
+                        resume::remove(&resume_key);
+                    }
+                    Err(e) => return Err(e), // 保留断点，下次继续
+                }
+            } else {
+                resume::remove(&resume_key);
+            }
+        }
+
+        // 2. 全新上传：115 要求 SHA1 大写：fileid 为整文件 SHA1，preid 为前 128KB 的 SHA1
         let (sha1_full, sha1_pre) = sha1_full_and_prefix(local_path, 128 * 1024)?;
 
         // 上传初始化（target 需加 U_1_ 前缀；参数名以官方开放接口为准：file_name / file_size）
         let mut form: Vec<(&str, String)> = vec![
-            ("file_name", file_name),
+            ("file_name", file_name.clone()),
             ("file_size", size.to_string()),
             ("target", format!("U_1_{cid}")),
             ("fileid", sha1_full),
@@ -480,34 +685,19 @@ impl Pan115Client {
                 "上传初始化失败(status={status}): {body}"
             )));
         }
-        self.upload_via_oss(&data, local_path, size, on_progress)
+        let resume_ctx = super::oss::UploadResumeContext {
+            key: resume_key,
+            cid: cid.to_string(),
+            file_name,
+            file_size: size,
+            file_mtime_ns: mtime_ns,
+        };
+        self.upload_via_oss(&data, local_path, size, on_progress, &resume_ctx)
             .await
     }
 
-    /// 通过 OSS 直传真实上传文件字节（小文件单传，大文件分片）。
-    async fn upload_via_oss(
-        &self,
-        init_data: &serde_json::Value,
-        local_path: &std::path::Path,
-        size: u64,
-        on_progress: Option<&crate::backend::ProgressCallback<'_>>,
-    ) -> AppResult<()> {
-        // 解析 init 返回的 OSS 目标信息
-        let bucket = init_data
-            .get("bucket")
-            .and_then(|v| v.as_str())
-            .unwrap_or_default()
-            .to_string();
-        let object = init_data
-            .get("object")
-            .and_then(|v| v.as_str())
-            .unwrap_or_default()
-            .to_string();
-
-        // callback 可能是对象或数组，取其中的 callback / callback_var 字符串
-        let (callback, callback_var) = parse_callback(init_data)?;
-
-        // 获取 STS 临时凭证
+    /// 获取 OSS 上传用的 STS 临时凭证。
+    async fn fetch_sts_cred(&self) -> AppResult<super::oss::StsCredential> {
         let token_body = self
             .request(reqwest::Method::GET, API_UPLOAD_GET_TOKEN, &[])
             .await?;
@@ -545,12 +735,40 @@ impl Pan115Client {
             return Err(AppError::Pan115("获取 STS 凭证失败: 缺少 endpoint".to_string()));
         }
 
-        let cred = super::oss::StsCredential {
+        Ok(super::oss::StsCredential {
             access_key_id,
             access_key_secret,
             security_token,
             endpoint,
-        };
+        })
+    }
+
+    /// 通过 OSS 直传真实上传文件字节（小文件单传，大文件分片）。
+    async fn upload_via_oss(
+        &self,
+        init_data: &serde_json::Value,
+        local_path: &std::path::Path,
+        size: u64,
+        on_progress: Option<&crate::backend::ProgressCallback<'_>>,
+        resume_ctx: &super::oss::UploadResumeContext,
+    ) -> AppResult<()> {
+        // 解析 init 返回的 OSS 目标信息
+        let bucket = init_data
+            .get("bucket")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_string();
+        let object = init_data
+            .get("object")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_string();
+
+        // callback 可能是对象或数组，取其中的 callback / callback_var 字符串
+        let (callback, callback_var) = parse_callback(init_data)?;
+
+        // 获取 STS 临时凭证
+        let cred = self.fetch_sts_cred().await?;
         let target = super::oss::OssTarget {
             bucket,
             object,
@@ -558,8 +776,8 @@ impl Pan115Client {
             callback_var,
         };
 
-        // 分片阈值：100MB 以上走分片
-        const THRESHOLD: u64 = 100 * 1024 * 1024;
+        // 分片阈值：16MB 以上走分片（支持断点续传）
+        const THRESHOLD: u64 = 16 * 1024 * 1024;
         super::oss::upload_file(
             &self.client,
             &cred,
@@ -568,6 +786,7 @@ impl Pan115Client {
             size,
             THRESHOLD,
             on_progress,
+            resume_ctx,
         )
         .await
     }
@@ -717,6 +936,46 @@ fn sha1_range(path: &std::path::Path, start: u64, len: u64) -> AppResult<String>
     Ok(format!("{:X}", hasher.finalize()))
 }
 
+/// 下载临时文件路径：同目录隐藏文件 `.<文件名>.qfsync.part`。
+///
+/// 隐藏文件与 `.part` 后缀会被本地扫描与目录监听忽略，不会误同步。
+pub fn download_part_path(local_path: &Path) -> PathBuf {
+    let name = local_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("download");
+    local_path.with_file_name(format!(".{name}.qfsync.part"))
+}
+
+/// 下载断点元信息路径（记录远端大小与版本，用于判断旧进度是否仍可续传）。
+fn download_meta_path(local_path: &Path) -> PathBuf {
+    let name = local_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("download");
+    local_path.with_file_name(format!(".{name}.qfsync.part.meta"))
+}
+
+/// 用临时文件替换目标文件。
+fn replace_file(part: &Path, dest: &Path) -> AppResult<()> {
+    if dest.exists() {
+        std::fs::remove_file(dest)?;
+    }
+    std::fs::rename(part, dest)?;
+    Ok(())
+}
+
+/// 从 `Content-Range` 响应头解析远端文件总大小（如 `bytes 100-999/1000`）。
+fn content_range_total(resp: &reqwest::Response) -> Option<u64> {
+    let value = resp
+        .headers()
+        .get(reqwest::header::CONTENT_RANGE)?
+        .to_str()
+        .ok()?;
+    let total = value.rsplit('/').next()?.trim();
+    total.parse::<u64>().ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -811,5 +1070,192 @@ mod tests {
             "7C211433F02071597741E6FF5A8EA34789ABBF43"
         );
         std::fs::remove_file(&path).ok();
+    }
+
+    fn dummy_client() -> Pan115Client {
+        Pan115Client::new(TokenSet {
+            access_token: "test".to_string(),
+            refresh_token: "test".to_string(),
+            expires_at: chrono::Utc::now().timestamp() + 3600,
+            user_id: "1".to_string(),
+        })
+    }
+
+    /// 启动本地 HTTP 服务模拟 115 下载直链，记录每次请求的 Range 头。
+    async fn spawn_range_server(
+        data: Vec<u8>,
+        support_range: bool,
+    ) -> (
+        String,
+        std::sync::Arc<std::sync::Mutex<Vec<Option<String>>>>,
+    ) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let ranges = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let ranges_srv = std::sync::Arc::clone(&ranges);
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let data = data.clone();
+                let ranges = std::sync::Arc::clone(&ranges_srv);
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let mut req = Vec::new();
+                    loop {
+                        let n = socket.read(&mut buf).await.unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        req.extend_from_slice(&buf[..n]);
+                        if req.windows(4).any(|w| w == b"\r\n\r\n") {
+                            break;
+                        }
+                    }
+                    let text = String::from_utf8_lossy(&req).to_string();
+                    let range = text.lines().find_map(|l| {
+                        if l.to_ascii_lowercase().starts_with("range:") {
+                            Some(l.split_once(':').unwrap().1.trim().to_string())
+                        } else {
+                            None
+                        }
+                    });
+                    ranges.lock().unwrap().push(range.clone());
+                    let total = data.len();
+                    let (status, start, body) = if support_range {
+                        if let Some(r) = range {
+                            let start: usize = r
+                                .trim_start_matches("bytes=")
+                                .split('-')
+                                .next()
+                                .and_then(|v| v.parse().ok())
+                                .unwrap_or(0);
+                            ("206 Partial Content", start, data[start..].to_vec())
+                        } else {
+                            ("200 OK", 0, data)
+                        }
+                    } else {
+                        ("200 OK", 0, data)
+                    };
+                    let mut head = format!(
+                        "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n",
+                        body.len()
+                    );
+                    if status.starts_with("206") {
+                        head.push_str(&format!(
+                            "Content-Range: bytes {}-{}/{}\r\n",
+                            start,
+                            total - 1,
+                            total
+                        ));
+                    }
+                    head.push_str("\r\n");
+                    let _ = socket.write_all(head.as_bytes()).await;
+                    let _ = socket.write_all(&body).await;
+                    let _ = socket.shutdown().await;
+                });
+            }
+        });
+        (format!("http://{addr}/file.bin"), ranges)
+    }
+
+    #[test]
+    fn test_download_part_path_hidden() {
+        let p = download_part_path(std::path::Path::new("/tmp/dir/photo.jpg"));
+        assert_eq!(p, PathBuf::from("/tmp/dir/.photo.jpg.qfsync.part"));
+        let name = p.file_name().unwrap().to_str().unwrap();
+        assert!(name.starts_with('.'));
+        assert!(name.ends_with(".part"));
+    }
+
+    #[tokio::test]
+    async fn test_download_resumes_from_partial_file() {
+        let tmp = std::env::temp_dir().join(format!("qfsync-dl-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let dest = tmp.join("video.mp4");
+        let data: Vec<u8> = (0..(600 * 1024)).map(|i| (i % 251) as u8).collect();
+        let split = 300 * 1024;
+
+        // 模拟上次中断：已下载前一半 + 元信息
+        let part = download_part_path(&dest);
+        let meta = download_meta_path(&dest);
+        std::fs::write(&part, &data[..split]).unwrap();
+        std::fs::write(
+            &meta,
+            serde_json::json!({ "size": data.len(), "version": "pc-1" }).to_string(),
+        )
+        .unwrap();
+
+        let (url, ranges) = spawn_range_server(data.clone(), true).await;
+        let client = dummy_client();
+        let progress = std::sync::Mutex::new(Vec::new());
+        let cb: crate::backend::ProgressCallback<'_> = Box::new(|t, total| {
+            progress.lock().unwrap().push((t, total));
+        });
+        client
+            .download_to_file(&url, &dest, data.len() as u64, "pc-1", Some(&cb))
+            .await
+            .unwrap();
+
+        let requests = ranges.lock().unwrap().clone();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].as_deref(), Some("bytes=307200-"));
+        assert_eq!(std::fs::read(&dest).unwrap(), data);
+        assert!(!part.exists());
+        assert!(!meta.exists());
+        assert_eq!(
+            progress.lock().unwrap().last().copied(),
+            Some((data.len() as u64, data.len() as u64))
+        );
+        std::fs::remove_dir_all(&tmp).ok();
+    }
+
+    #[tokio::test]
+    async fn test_download_restarts_when_version_changed_or_no_range_support() {
+        let tmp = std::env::temp_dir().join(format!("qfsync-dl2-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let data: Vec<u8> = (0..(200 * 1024)).map(|i| (i % 199) as u8).collect();
+
+        // 版本不一致：丢弃旧 .part 从头下载
+        let dest = tmp.join("a.bin");
+        let part = download_part_path(&dest);
+        let meta = download_meta_path(&dest);
+        std::fs::write(&part, vec![0u8; 50 * 1024]).unwrap();
+        std::fs::write(
+            &meta,
+            serde_json::json!({"size": data.len(), "version": "old"}).to_string(),
+        )
+        .unwrap();
+
+        let (url, ranges) = spawn_range_server(data.clone(), true).await;
+        let client = dummy_client();
+        client
+            .download_to_file(&url, &dest, data.len() as u64, "new", None)
+            .await
+            .unwrap();
+        assert!(ranges.lock().unwrap()[0].is_none());
+        assert_eq!(std::fs::read(&dest).unwrap(), data);
+        assert!(!part.exists());
+        assert!(!meta.exists());
+
+        // 服务端不支持 Range：忽略已有分片，从头覆盖写入
+        let dest2 = tmp.join("b.bin");
+        let part2 = download_part_path(&dest2);
+        let meta2 = download_meta_path(&dest2);
+        std::fs::write(&part2, vec![9u8; 50 * 1024]).unwrap();
+        std::fs::write(
+            &meta2,
+            serde_json::json!({"size": data.len(), "version": "v2"}).to_string(),
+        )
+        .unwrap();
+        let (url2, _ranges2) = spawn_range_server(data.clone(), false).await;
+        client
+            .download_to_file(&url2, &dest2, data.len() as u64, "v2", None)
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(&dest2).unwrap(), data);
+        std::fs::remove_dir_all(&tmp).ok();
     }
 }

@@ -146,7 +146,12 @@ impl StorageBackend for Pan115Backend {
         Ok(())
     }
 
-    async fn download(&self, remote_path: &str, local_path: &std::path::Path) -> AppResult<()> {
+    async fn download(
+        &self,
+        remote_path: &str,
+        local_path: &std::path::Path,
+        on_progress: Option<&crate::backend::ProgressCallback<'_>>,
+    ) -> AppResult<()> {
         let parent = remote_path.rsplit_once('/').map(|(p, _)| p).unwrap_or("");
         let name = remote_path
             .rsplit_once('/')
@@ -159,14 +164,16 @@ impl StorageBackend for Pan115Backend {
             .find(|f| f.file_category != "0" && f.name == name)
             .ok_or_else(|| AppError::Sync(format!("远端文件不存在: {remote_path}")))?;
 
+        let size = file.size.parse::<u64>().unwrap_or(0);
+        let version_key = if file.pick_code.is_empty() {
+            file.file_id.as_str()
+        } else {
+            file.pick_code.as_str()
+        };
         let url = self.client.download_url(&file.pick_code).await?;
-        let bytes = self.client.download_bytes(&url).await?;
-
-        if let Some(parent) = local_path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::write(local_path, &bytes)?;
-        Ok(())
+        self.client
+            .download_to_file(&url, local_path, size, version_key, on_progress)
+            .await
     }
 
     async fn delete(&self, remote_path: &str) -> AppResult<()> {

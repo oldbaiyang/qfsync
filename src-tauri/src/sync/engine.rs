@@ -672,8 +672,21 @@ impl SyncEngine {
                 file_size: entry.size,
             });
             let remote_path = self.to_remote_path(rel);
+            let on_bytes = Arc::clone(&on_progress);
+            let rel_cb = rel.clone();
+            let cb: Box<dyn Fn(u64, u64) + Send + Sync> =
+                Box::new(move |transferred: u64, file_size: u64| {
+                    on_bytes(SyncProgress {
+                        current_path: rel_cb.clone(),
+                        done,
+                        total,
+                        action: "下载".to_string(),
+                        transferred,
+                        file_size,
+                    });
+                });
             match self
-                .cancellable(self.remote.download(&remote_path, &full))
+                .cancellable(self.remote.download(&remote_path, &full, Some(&cb)))
                 .await
             {
                 Ok(_) => {
@@ -829,7 +842,7 @@ impl SyncEngine {
                                 if let Err(e) = self
                                     .cancellable(
                                         self.remote
-                                            .download(&self.to_remote_path(&rel), &root.join(&rel)),
+                                            .download(&self.to_remote_path(&rel), &root.join(&rel), None),
                                     )
                                     .await
                                 {
@@ -981,16 +994,31 @@ impl SyncEngine {
                         current_path: rel.clone(),
                         done,
                         total,
-                        action,
+                        action: action.clone(),
                         transferred: 0,
                         file_size: size,
                     });
                     let result = match &self.local_root {
                         Some(root) => {
-                            self.cancellable(
-                                self.remote
-                                    .download(&self.to_remote_path(&rel), &root.join(&rel)),
-                            )
+                            let on_bytes = Arc::clone(&on_progress);
+                            let rel_cb = rel.clone();
+                            let action_cb = action.clone();
+                            let cb: Box<dyn Fn(u64, u64) + Send + Sync> =
+                                Box::new(move |transferred: u64, file_size: u64| {
+                                    on_bytes(SyncProgress {
+                                        current_path: rel_cb.clone(),
+                                        done,
+                                        total,
+                                        action: action_cb.clone(),
+                                        transferred,
+                                        file_size,
+                                    });
+                                });
+                            self.cancellable(self.remote.download(
+                                &self.to_remote_path(&rel),
+                                &root.join(&rel),
+                                Some(&cb),
+                            ))
                             .await
                         }
                         None => Err(AppError::Config("缺少本地根目录".to_string())),
@@ -1871,8 +1899,15 @@ mod tests {
         ) -> AppResult<()> {
             self.inner.upload(local_path, remote_path, on_progress).await
         }
-        async fn download(&self, remote_path: &str, local_path: &std::path::Path) -> AppResult<()> {
-            self.inner.download(remote_path, local_path).await
+        async fn download(
+            &self,
+            remote_path: &str,
+            local_path: &std::path::Path,
+            on_progress: Option<&crate::backend::ProgressCallback<'_>>,
+        ) -> AppResult<()> {
+            self.inner
+                .download(remote_path, local_path, on_progress)
+                .await
         }
         async fn delete(&self, remote_path: &str) -> AppResult<()> {
             self.inner.delete(remote_path).await
@@ -1948,8 +1983,15 @@ mod tests {
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             self.inner.upload(local_path, remote_path, on_progress).await
         }
-        async fn download(&self, remote_path: &str, local_path: &std::path::Path) -> AppResult<()> {
-            self.inner.download(remote_path, local_path).await
+        async fn download(
+            &self,
+            remote_path: &str,
+            local_path: &std::path::Path,
+            on_progress: Option<&crate::backend::ProgressCallback<'_>>,
+        ) -> AppResult<()> {
+            self.inner
+                .download(remote_path, local_path, on_progress)
+                .await
         }
         async fn delete(&self, remote_path: &str) -> AppResult<()> {
             self.inner.delete(remote_path).await

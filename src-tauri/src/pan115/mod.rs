@@ -3,6 +3,7 @@
 pub mod auth;
 pub mod client;
 pub mod oss;
+pub mod resume;
 
 pub use auth::{DeviceCode, QrStatus, TokenSet};
 pub use client::Pan115Client;

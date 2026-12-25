@@ -56,8 +56,15 @@ pub trait StorageBackend: Send + Sync {
         on_progress: Option<&ProgressCallback<'_>>,
     ) -> AppResult<()>;
 
-    /// 下载远端文件到本地路径。
-    async fn download(&self, remote_path: &str, local_path: &std::path::Path) -> AppResult<()>;
+    /// 下载远端文件到本地路径（支持断点续传：中断后保留临时分片，重试时继续）。
+    ///
+    /// `on_progress` 为可选进度回调，参数为 (已传输字节, 总字节)。
+    async fn download(
+        &self,
+        remote_path: &str,
+        local_path: &std::path::Path,
+        on_progress: Option<&ProgressCallback<'_>>,
+    ) -> AppResult<()>;
 
     /// 删除远端条目（文件或目录）。
     async fn delete(&self, remote_path: &str) -> AppResult<()>;

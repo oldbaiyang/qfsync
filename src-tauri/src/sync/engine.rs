@@ -304,6 +304,20 @@ fn decide_dir(local_exists: bool, remote_exists: bool, in_baseline: bool) -> Dir
     }
 }
 
+/// 路径本身或其任一祖先目录已在本次同步中被成功删除。
+fn is_under_deleted_dir(path: &str, deleted: &HashSet<String>) -> bool {
+    let mut cur = path;
+    loop {
+        if deleted.contains(cur) {
+            return true;
+        }
+        match cur.rfind('/') {
+            Some(i) => cur = &cur[..i],
+            None => return false,
+        }
+    }
+}
+
 /// 同一路径一端是文件、一端是目录时的冲突决策（Upload=采用本地，Download=采用远端）。
 fn decide_type_conflict(
     strategy: ConflictStrategy,
@@ -1086,6 +1100,22 @@ impl SyncEngine {
                 }
                 FileOp::Upload => {
                     let size = l.map(|e| e.size).unwrap_or(0);
+                    // 文件可能在扫描后、上传前被删除或重命名（如自动同步与用户操作竞态），
+                    // 此时跳过而不是记为失败，避免历史记录出现无意义的失败。
+                    if let Some(root) = &self.local_root {
+                        if !root.join(&rel).exists() {
+                            report.skipped += 1;
+                            report.record_change(
+                                &rel,
+                                false,
+                                "upload",
+                                "skipped",
+                                size,
+                                Some("本地文件已不存在，跳过上传".to_string()),
+                            );
+                            continue;
+                        }
+                    }
                     on_progress(SyncProgress {
                         current_path: rel.clone(),
                         done,
@@ -1316,6 +1346,8 @@ impl SyncEngine {
 
         let mut dir_mutated_local = false;
         let mut dir_mutated_remote = false;
+        // 本次已成功删除的远端目录（删除顺序先子后父，用于修正 remote_tree 快照的误判）
+        let mut deleted_remote_dirs: HashSet<String> = HashSet::new();
 
         for (rel, op) in mkdir_ops {
             self.check_cancelled()?;
@@ -1426,9 +1458,14 @@ impl SyncEngine {
                     }
                 }
                 DirOp::DeleteRemote => {
-                    // 安全保护：远端目录下仍有条目时不删（115 删目录会递归删除）
+                    // 安全保护：远端目录下仍有条目时不删（115 删目录会递归删除）。
+                    // remote_tree 是同步开始时的快照，已在本轮删除的子目录仍在其中，
+                    // 需排除掉，否则父目录会被误判为非空。
                     let prefix = format!("{rel}/");
-                    let has_children = remote_tree.keys().any(|k| k.starts_with(&prefix));
+                    let has_children = remote_tree.keys().any(|k| {
+                        k.starts_with(&prefix)
+                            && !is_under_deleted_dir(k, &deleted_remote_dirs)
+                    });
                     if has_children {
                         report.failed += 1;
                         failed.insert(rel.clone());
@@ -1459,6 +1496,7 @@ impl SyncEngine {
                         Ok(_) => {
                             report.deleted += 1;
                             dir_mutated_remote = true;
+                            deleted_remote_dirs.insert(rel.clone());
                             report.record_change(&rel, true, "delete_remote", "success", 0, None);
                         }
                         Err(AppError::Cancelled) => return Err(AppError::Cancelled),

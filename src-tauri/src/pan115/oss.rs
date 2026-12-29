@@ -192,7 +192,9 @@ async fn multipart_upload(
     let base_url = format!("https://{}.{}/{}", target.bucket, cred.endpoint, target.object);
 
     // 1. 初始化分片上传，获取 uploadId
-    // 115 要求顺序分片上传（sequential），该参数需同时参与 OSS V1 签名
+    // 115 要求顺序分片上传（sequential），该参数需同时参与 OSS V1 签名。
+    // 注意：InitiateMultipartUpload 请求不带 Content-Type 头，签名中的
+    // Content-Type 必须为空，否则 OSS 返回 SignatureDoesNotMatch。
     let date = gmt_date();
     let resource = canonicalized_resource(&target.bucket, &target.object, "sequential&uploads");
     let auth = oss_authorization(
@@ -200,7 +202,7 @@ async fn multipart_upload(
         &cred.access_key_secret,
         "POST",
         "",
-        "application/octet-stream",
+        "",
         &date,
         &format!("x-oss-security-token:{}\n", cred.security_token),
         &resource,
